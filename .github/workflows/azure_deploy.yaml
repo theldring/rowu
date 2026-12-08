@@ -26,7 +26,7 @@ jobs:
 
       - name: Build and push image to ACR
         run: |
-          docker build . -t ${{ secrets.ACR_LOGIN_SERVER }}/open-webui:${{ github.sha }}
+          docker build --build-arg NODE_OPTIONS=--max-old-space-size=12288 . -t ${{ secrets.ACR_LOGIN_SERVER }}/open-webui:${{ github.sha }}
           docker push ${{ secrets.ACR_LOGIN_SERVER }}/open-webui:${{ github.sha }}
       - name: Deploy to Azure Web App
         uses: azure/webapps-deploy@v2

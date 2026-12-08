@@ -8,6 +8,7 @@ from open_webui.config import BYPASS_ADMIN_ACCESS_CONTROL
 from open_webui.models.access_grants import AccessGrants
 from open_webui.models.config import Config
 from open_webui.utils.access_control import has_permission
+from open_webui.utils.access_control.notes import has_note_access
 from sqlalchemy import select
 
 
@@ -18,6 +19,7 @@ def resource_models():
     from open_webui.models.notes import Note
     from open_webui.models.prompts import Prompt
     from open_webui.models.skills import Skill
+    from open_webui.models.tasks import Task
     from open_webui.models.tools import Tool
 
     return dict(
@@ -28,6 +30,7 @@ def resource_models():
         tool=Tool,
         note=Note,
         chat=Chat,
+        task=Task,
     )
 
 
@@ -64,6 +67,13 @@ async def comment_resource(resource_type, resource_id, user, db, *, lock=False, 
         from open_webui.models.chats import Chats
 
         allowed = await Chats.has_chat_access(resource_id, user, db=db, chat=resource)
+    elif resource_type == 'task':
+        from open_webui.models.tasks import TaskModel
+        from open_webui.utils.access_control.tasks import has_task_access
+
+        allowed = await Config.get('tasks.enable') and await has_task_access(
+            user.id, TaskModel.model_validate(resource), 'read', db
+        )
     else:
         if resource_type == 'note':
             if not await Config.get('notes.enable') or (
@@ -74,7 +84,11 @@ async def comment_resource(resource_type, resource_id, user, db, *, lock=False, 
         allowed = (
             allowed
             or (user.role == 'admin' and (resource_type == 'note' or BYPASS_ADMIN_ACCESS_CONTROL))
-            or await AccessGrants.has_access(user.id, resource_type, resource_id, 'read', db=db)
+            or (
+                await has_note_access(user.id, resource, 'read', db)
+                if resource_type == 'note'
+                else await AccessGrants.has_access(user.id, resource_type, resource_id, 'read', db=db)
+            )
         )
     if not allowed:
         raise HTTPException(404, 'Resource not found')
@@ -101,7 +115,7 @@ def note_comment_text(content):
     return text(content['json']) if isinstance(content.get('json'), dict) else content.get('md') or ''
 
 
-def validate_comment_target(resource_type, resource, form):
+async def validate_comment_target(resource_type, resource, form):
     if bool(form.target_type) != bool(form.target_id) or (form.anchor and not form.target_id):
         raise HTTPException(422, 'A selection requires a target')
     if not form.target_id:
@@ -111,7 +125,9 @@ def validate_comment_target(resource_type, resource, form):
 
         target = next((p for p in normalize_pages(resource.data)['pages'] if p['id'] == form.target_id), None)
     elif resource_type == 'chat' and form.target_type == 'chat_message':
-        target = (resource.chat.get('history', {}).get('messages') or {}).get(form.target_id)
+        from open_webui.models.chats import Chats
+
+        target = await Chats.get_message_by_id_and_message_id(resource.id, form.target_id)
         if target and target.get('role') == 'assistant' and target.get('done') is False:
             raise HTTPException(409, 'Wait for the message to finish')
     else:

@@ -23,9 +23,9 @@
 	const COMPACT_ROW: Record<DiffRow['type'], string> = {
 		addition: 'bg-green-500/8 text-green-700 dark:bg-green-500/10 dark:text-green-300',
 		deletion: 'bg-red-500/7 text-red-700 dark:bg-red-500/10 dark:text-red-300',
-		hunk: 'text-gray-400 dark:text-gray-500',
+		hunk: 'text-base-400 dark:text-base-500',
 		file: '',
-		meta: 'italic text-gray-400 dark:text-gray-500',
+		meta: 'italic text-base-400 dark:text-base-500',
 		context: ''
 	};
 
@@ -50,9 +50,9 @@
 		: compact
 			? 'grid-cols-[1.25rem_minmax(0,1fr)]'
 			: 'grid-cols-[1.75rem_minmax(0,1fr)]';
-	$: numberClass = `px-[0.5ch] text-right select-none before:content-[attr(data-line-number)] ${
+	$: numberClass = `px-[0.5ch] text-end select-none before:content-[attr(data-line-number)] ${
 		compact
-			? 'text-gray-400 dark:text-gray-500'
+			? 'text-base-400 dark:text-base-500'
 			: 'text-[#6e7781] dark:text-[#8b949e] border-e border-[#80808020]'
 	}`;
 </script>
@@ -60,7 +60,7 @@
 <div
 	class="overflow-x-auto {compact
 		? 'text-xs bg-transparent text-inherit'
-		: 'text-sm bg-white text-[#24292f] dark:bg-[#0d1117] dark:text-[#c9d1d9]'}"
+		: 'text-sm bg-base-0 text-[#24292f] dark:bg-[#0d1117] dark:text-[#c9d1d9]'}"
 	dir="ltr"
 	style:--diff-gutter-width={gutterWidth}
 >
@@ -79,7 +79,7 @@
 							data-line-number={row.newNumber ?? ''}
 							aria-hidden="true"></span>{/if}<span
 						class="text-center {compact ? 'font-normal' : 'font-bold'}">{row.prefix}</span
-					><span class="pl-1 pr-4"
+					><span class="ps-1 pe-4"
 						>{#each row.segments as segment}<span
 								class={segment.changed
 									? `rounded-xs [box-decoration-break:clone] ${changedClass[row.type] ?? ''}`

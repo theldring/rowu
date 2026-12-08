@@ -43,6 +43,7 @@ export type OutputDetailToken = {
 		type: string;
 		id?: string;
 		name?: string;
+		tool_id?: string;
 		display_label?: string;
 		running_label?: string;
 		done?: string;
@@ -87,6 +88,11 @@ export type OutputDisplayItem =
 			id: string;
 			summary: string;
 			status?: 'in_progress' | 'failed';
+	  }
+	| {
+			type: 'steps';
+			id: string;
+			items: OutputDisplayItem[];
 	  };
 
 type ResponseStreamEvent = {
@@ -199,7 +205,10 @@ function getInlineFileFromToolOutput(callItem?: OutputItem, resultItem?: OutputI
 	}
 
 	const result = parseJSONStringValue(getToolResultText(resultItem)) as Record<string, unknown>;
-	const isTerminalFile = result?.source === 'open_terminal' && !!result.terminal_selector;
+	if (result && result.machine_selector === undefined && result.terminal_selector !== undefined) {
+		result.machine_selector = result.terminal_selector; // saved before the rename
+	}
+	const isMachineFile = result?.source === 'open_terminal' && !!result.machine_selector;
 	const isOpenWebUIFile = result?.source === 'open_webui';
 	if (
 		!result ||
@@ -207,7 +216,7 @@ function getInlineFileFromToolOutput(callItem?: OutputItem, resultItem?: OutputI
 		result.type !== 'file' ||
 		!result.path ||
 		result.exists === false ||
-		!(isTerminalFile || isOpenWebUIFile)
+		!(isMachineFile || isOpenWebUIFile)
 	) {
 		return null;
 	}
@@ -234,9 +243,7 @@ export function buildToolCallToken(
 				typeof item.arguments === 'string'
 					? JSON.parse(item.arguments || '{}')
 					: (item.arguments ?? {});
-			const task = typeof args.task === 'string' && args.task ? args.task : '?';
-			const label = args.background ? 'Background sub-agent' : 'Sub-agent';
-			name = `${label}: "${task.length > 60 ? `${task.slice(0, 60)}...` : task}"`;
+			name = String(args.title || args.task || 'Sub-agent').slice(0, 60);
 		} catch {
 			name = 'Sub-agent';
 		}
@@ -257,6 +264,8 @@ export function buildToolCallToken(
 			type: 'tool_calls',
 			id: callId,
 			name,
+			// Only server-set builtin ids get fixed labels; a user tool may share a builtin's name.
+			tool_id: item.tool_type === 'builtin' ? item.tool_id : undefined,
 			running_label:
 				typeof item.display_labels?.running === 'string' ? item.display_labels.running : '',
 			display_label:
@@ -278,7 +287,11 @@ export function buildToolCallToken(
 function buildReasoningToken(item: OutputItem, isLastItem: boolean) {
 	const duration = item.duration ?? '';
 	const isDone = isDoneStatus(item.status) || item.duration !== undefined || !isLastItem;
-	const text = getReasoningText(item)
+	const reasoningText = getReasoningText(item);
+	if (isDone && !reasoningText.trim()) {
+		return null;
+	}
+	const text = reasoningText
 		.split('\n')
 		.map((line) => (line.startsWith('>') ? line : `> ${line}`))
 		.join('\n');
@@ -543,6 +556,33 @@ export function buildOutputDisplayItems(output: OutputItem[] = []): OutputDispla
 	});
 
 	return displayItems;
+}
+
+// Folds a reply's work into one row so only the text after its last tool call stays open,
+// while streaming and after. Anything the user must still see or act on keeps the reply unfolded.
+export function foldOutputSteps(displayItems: OutputDisplayItem[]): OutputDisplayItem[] {
+	let answerStart = displayItems.length;
+	while (answerStart > 0 && displayItems[answerStart - 1].type === 'message') {
+		answerStart--;
+	}
+
+	const steps = displayItems.slice(0, answerStart);
+	const tokens = steps.flatMap((item) =>
+		item.type === 'detail_group' ? item.tokens : item.type === 'detail_single' ? [item.token] : []
+	);
+	if (
+		!steps.every((item) =>
+			['message', 'detail_single', 'detail_group', 'context_compaction'].includes(item.type)
+		) ||
+		!tokens.some((token) => token.attributes.type === 'tool_calls') ||
+		tokens.some((token) =>
+			['pending', 'queued', 'requires_approval'].includes(token.attributes.status ?? '')
+		)
+	) {
+		return displayItems;
+	}
+
+	return [{ type: 'steps', id: 'steps', items: steps }, ...displayItems.slice(answerStart)];
 }
 
 export function getOutputText(output?: OutputItem[] | null): string {

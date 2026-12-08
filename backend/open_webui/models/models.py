@@ -168,7 +168,9 @@ class ModelMeta(BaseModel):
         if v is None:
             return v
         try:
-            return validate_image_url(v, file_only=info.field_name == 'background_image_url')
+            return validate_image_url(
+                v, file_only=info.field_name == 'background_image_url' or str(v).startswith('/api/v1/files/')
+            )
         except ValueError:
             if info.field_name == 'background_image_url':
                 raise
@@ -427,9 +429,9 @@ class ModelsTable:
             return models
 
     async def get_model_owner_ids_by_file_id(
-        self, file_id: str, db: AsyncSession | None = None, include_background: bool = False
+        self, file_id: str, owner_id: str, db: AsyncSession | None = None, include_background: bool = False
     ) -> dict[str, str]:
-        """Find file references; include_background adds read-only background/avatar assets."""
+        """Find owner_id's file references; include_background adds read-only background/profile/avatar assets."""
         async with get_async_db_context(db) as db:
             # File ids are server-generated uuids, so the text match can only over-match.
             result = await db.execute(
@@ -441,14 +443,18 @@ class ModelsTable:
             return {
                 model_id: user_id
                 for model_id, user_id, meta in result.all()
-                if any(
-                    isinstance(item, dict) and item.get('type') == 'file' and item.get('id') == file_id
-                    for item in meta.get('knowledge') or []
+                if (
+                    user_id == owner_id
+                    and any(
+                        isinstance(item, dict) and item.get('type') == 'file' and item.get('id') == file_id
+                        for item in meta.get('knowledge') or []
+                    )
                 )
                 or (
                     include_background
                     and (
-                        meta.get('background_image_url') == f'/api/v1/files/{file_id}/content'
+                        f'/api/v1/files/{file_id}/content'
+                        in (meta.get('background_image_url'), meta.get('profile_image_url'))
                         or (meta.get('voice_avatar') or {}).get('file_id') == file_id
                         or any(
                             asset.get('file_id') == file_id
@@ -515,6 +521,7 @@ class ModelsTable:
                     stmt = stmt.filter(
                         or_(
                             Model.name.ilike(f'%{query_key}%'),
+                            Model.id.ilike(f'%{query_key}%'),
                             Model.base_model_id.ilike(f'%{query_key}%'),
                             User.name.ilike(f'%{query_key}%'),
                             User.email.ilike(f'%{query_key}%'),
@@ -570,6 +577,8 @@ class ModelsTable:
 
             else:
                 stmt = stmt.order_by(Model.created_at.desc())
+
+            stmt = stmt.order_by(Model.id)
 
             # Count BEFORE pagination
             count_result = await db.execute(select(func.count()).select_from(stmt.subquery()))

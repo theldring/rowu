@@ -1,12 +1,21 @@
 <script lang="ts">
 	import { getContext, onMount, onDestroy, tick } from 'svelte';
-	import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.mjs?url';
+	import pdfWorkerUrl from 'pdfjs-dist/legacy/build/pdf.worker.mjs?url';
 	import panzoom, { type PanZoom } from 'panzoom';
 	import { clampDocumentTargetPage } from '$lib/utils/documentPreview';
 	import Spinner from './Spinner.svelte';
 	import { readPdfComments } from '$lib/utils/comments/pdf';
 	import { mapWordComments, type PdfTextRun } from '$lib/utils/comments/pdfAnchors';
-	import { findTextRange, highlightRange, commentPin } from '$lib/utils/comments/highlights';
+	import {
+		findTextRange,
+		highlightRange,
+		markRange,
+		markAt,
+		rangeOf,
+		textIndex,
+		commentPin,
+		type TextQuoteSelector
+	} from '$lib/utils/comments/highlights';
 	import type { FileComment, CommentResult } from '$lib/utils/comments/types';
 
 	const i18n: any = getContext('i18n');
@@ -23,6 +32,10 @@
 	export let onCommentSelect: ((comment: FileComment) => void) | null = null;
 	export let selectedComment: FileComment | null = null;
 	export let sourceComments: FileComment[] | null = null;
+	/** Text to mark on whichever rendered pages contain it, such as a cited passage. */
+	export let highlightQuotes: TextQuoteSelector[] | null = null;
+	/** Called with the index of the quote under the pointer and where its mark sits, or null. */
+	export let onQuoteHover: ((index: number | null, rect: DOMRect | null) => void) | null = null;
 	export let onAnchors: ((ids: string[]) => void) | null = null;
 	let mappedSource: FileComment[] | null = null;
 	let mappedDoc: PdfDocument | null = null;
@@ -93,8 +106,45 @@
 	let lastWidth = 0;
 	let lastHeight = 0;
 	let resizeTimer: ReturnType<typeof setTimeout>;
+	const renderQuoteHighlights = () => {
+		for (const wrapper of Array.from(
+			sceneElement?.querySelectorAll<HTMLElement>('.pdf-page-wrapper') ?? []
+		)) {
+			wrapper.querySelector('.quote-highlight-layer')?.remove();
+			if (!highlightQuotes?.length || !wrapper.querySelector('.textLayer')?.hasChildNodes())
+				continue;
+			const layer = document.createElement('div');
+			layer.className = 'quote-highlight-layer';
+			Object.assign(layer.style, {
+				position: 'absolute',
+				inset: '0',
+				pointerEvents: 'none',
+				zIndex: '3'
+			});
+			const text = textIndex(wrapper);
+			highlightQuotes.forEach((quote, index) => {
+				// A repeated quote whose context cannot tell the repeats apart is left unmarked
+				const range = rangeOf(text, quote);
+				if (range) markRange(wrapper, layer, range, String(index));
+			});
+			if (layer.hasChildNodes()) wrapper.appendChild(layer);
+		}
+	};
+
+	// Marks let the text under them be selected, so the pointer is matched to them by position.
+	let hoveredQuote: number | null = null;
+	const handleQuoteHover = (event: MouseEvent | null) => {
+		if (!onQuoteHover) return;
+		const mark = event ? markAt(sceneElement, event.clientX, event.clientY) : undefined;
+		const index = mark ? Number(mark.dataset.quote) : null;
+		if (index === hoveredQuote) return;
+		hoveredQuote = index;
+		onQuoteHover(index, mark?.getBoundingClientRect() ?? null);
+	};
+
 	const renderCommentMarkers = async () => {
 		const token = ++markerToken;
+		renderQuoteHighlights();
 		if (!sceneElement || !pdfDoc || (!onComments && !sourceComments)) return;
 		const doc = pdfDoc;
 		for (const wrapper of Array.from(
@@ -329,6 +379,23 @@
 		}
 	};
 
+	/** The page holding the most of the quotes, the first such page on a tie. */
+	const findQuotePage = async (doc: PdfDocument, quotes: TextQuoteSelector[]) => {
+		const needles = quotes.map((quote) => quote.exact.normalize('NFKC').replace(/\s/g, ''));
+		let best: { page: number; count: number } | null = null;
+		for (let number = 1; number <= doc.numPages; number++) {
+			const content = await (await doc.getPage(number)).getTextContent();
+			const text = content.items
+				.map((item) => ('str' in item ? item.str : ''))
+				.join('')
+				.normalize('NFKC')
+				.replace(/\s/g, '');
+			const count = needles.filter((needle) => needle && text.includes(needle)).length;
+			if (count > (best?.count ?? 0)) best = { page: number, count };
+		}
+		return best?.page ?? null;
+	};
+
 	export const scrollToPage = async (page: number | null) => {
 		targetPage = page;
 		if (singlePage) {
@@ -400,7 +467,7 @@
 
 	const renderPage = async (wrapper: HTMLElement, forZoom: number) => {
 		const page = await pdfDoc!.getPage(Number(wrapper.dataset.pageNumber));
-		const pdfjs = await import('pdfjs-dist');
+		const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
 		const dpr = window.devicePixelRatio || 1;
 		const viewport = page.getViewport({ scale: 1 });
 		const cssScale = parseFloat(wrapper.style.width) / viewport.width;
@@ -495,8 +562,9 @@
 		cancelTextLayers();
 
 		const wrappers: HTMLElement[] = [];
-		const firstPage = singlePage ? selectedPage : 1;
-		const lastPage = singlePage ? selectedPage : pdfDoc.numPages;
+		const shownPage = clampDocumentTargetPage(targetPage, pdfDoc.numPages) ?? 1;
+		const firstPage = singlePage ? shownPage : 1;
+		const lastPage = singlePage ? shownPage : pdfDoc.numPages;
 
 		for (let i = firstPage; i <= lastPage; i++) {
 			const page = await pdfDoc.getPage(i);
@@ -547,7 +615,7 @@
 
 		const { x, y, scale } = pzInstance?.getTransform() ?? { x: 0, y: 0, scale: 1 };
 		const keepView =
-			singlePage && renderedPage && renderedPage !== selectedPage && Math.abs(scale - 1) >= 0.01;
+			singlePage && renderedPage && renderedPage !== shownPage && Math.abs(scale - 1) >= 0.01;
 		pageObserver?.disconnect();
 		for (const wrapper of nearbyWrappers) void releasePage(wrapper);
 		nearbyWrappers.clear();
@@ -556,7 +624,7 @@
 		void renderCommentMarkers();
 		lastRenderedZoom = 1;
 		zoomLevel = 1;
-		renderedPage = singlePage ? selectedPage : 0;
+		renderedPage = singlePage ? shownPage : 0;
 		initPanzoom();
 		if (keepView) {
 			pzInstance?.zoomAbs(0, 0, scale);
@@ -641,7 +709,7 @@
 		comments = [];
 
 		try {
-			const pdfjs = await import('pdfjs-dist');
+			const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
 			pdfjs.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 			let pdfData: ArrayBuffer | Uint8Array;
@@ -670,9 +738,17 @@
 						if (token === loadToken) onCommentsError?.();
 					});
 			}
+			const quotePageWanted = !targetPage && !!highlightQuotes?.length;
 			activePage = clampDocumentTargetPage(targetPage, pageCount) ?? 1;
 			targetPage = clampDocumentTargetPage(targetPage, pageCount) ?? 1;
 			await renderAllPages();
+			// Text cited without its page, as a paragraph of a whole document is, opens where it is
+			if (quotePageWanted && highlightQuotes) {
+				const doc = pdfDoc;
+				void findQuotePage(doc, highlightQuotes).then((page) => {
+					if (token === loadToken && page && activePage === 1) void scrollToPage(page);
+				});
+			}
 		} catch (e) {
 			if (token === loadToken) {
 				console.error('PDF render error:', e);
@@ -725,6 +801,7 @@
 	$: if (sourceComments && pdfDoc) void mapSourceComments();
 
 	$: if (selectedComment && !loading) void renderCommentMarkers();
+	$: if (highlightQuotes && !loading) void renderCommentMarkers();
 
 	onDestroy(() => {
 		markerToken++;
@@ -767,6 +844,8 @@
 		on:wheel|nonpassive={handleWheel}
 		on:dblclick|capture|stopPropagation={() => {}}
 		on:pointerdown={focusViewer}
+		on:mousemove={handleQuoteHover}
+		on:mouseleave={() => handleQuoteHover(null)}
 		on:keydown={handleKeyDown}
 	>
 		<div
@@ -777,12 +856,12 @@
 
 	{#if !error && pdfDoc}
 		<div
-			class="absolute bottom-3 left-1/2 -translate-x-1/2 z-10 flex items-center gap-0.5 rounded-lg bg-white/90 dark:bg-gray-850/90 backdrop-blur-sm shadow-lg border border-gray-200/60 dark:border-gray-700/60 px-1 py-0.5"
+			class="absolute bottom-3 left-1/2 -translate-x-1/2 z-10 flex items-center gap-0.5 rounded-lg bg-base-0/90 dark:bg-base-850/90 backdrop-blur-sm shadow-lg border border-base-200/60 dark:border-base-700/60 px-1 py-0.5"
 		>
 			{#if singlePage}
 				<button
 					type="button"
-					class="shrink-0 min-w-7 h-7 inline-flex items-center justify-center p-1.5 rounded-md hover:bg-gray-100 dark:hover:bg-gray-800 transition text-gray-500 dark:text-gray-400 disabled:opacity-30"
+					class="shrink-0 min-w-7 h-7 inline-flex items-center justify-center p-1.5 rounded-md hover:bg-base-100 dark:hover:bg-base-800 transition text-base-500 dark:text-base-400 disabled:opacity-30"
 					disabled={selectedPage === 1}
 					on:click={() => selectPage(selectedPage - 1)}
 					aria-label={`Previous ${itemLabel.toLowerCase()}`}
@@ -801,12 +880,12 @@
 					</svg>
 				</button>
 				<span
-					class="shrink-0 min-w-12 text-center text-[0.6875rem] text-gray-500 dark:text-gray-400 tabular-nums"
+					class="shrink-0 min-w-12 text-center text-[0.6875rem] text-base-500 dark:text-base-400 tabular-nums"
 					>{selectedPage} / {pageCount}</span
 				>
 				<button
 					type="button"
-					class="shrink-0 min-w-7 h-7 inline-flex items-center justify-center p-1.5 rounded-md hover:bg-gray-100 dark:hover:bg-gray-800 transition text-gray-500 dark:text-gray-400 disabled:opacity-30"
+					class="shrink-0 min-w-7 h-7 inline-flex items-center justify-center p-1.5 rounded-md hover:bg-base-100 dark:hover:bg-base-800 transition text-base-500 dark:text-base-400 disabled:opacity-30"
 					disabled={selectedPage === pageCount}
 					on:click={() => selectPage(selectedPage + 1)}
 					aria-label={`Next ${itemLabel.toLowerCase()}`}
@@ -828,7 +907,7 @@
 			<!-- Pinch covers in/out on coarse pointers; reset has no gesture, so it stays -->
 			<button
 				type="button"
-				class="shrink-0 min-w-7 h-7 inline-flex items-center justify-center p-1.5 rounded-md hover:bg-gray-100 dark:hover:bg-gray-800 transition text-gray-500 dark:text-gray-400 pointer-coarse:hidden"
+				class="shrink-0 min-w-7 h-7 inline-flex items-center justify-center p-1.5 rounded-md hover:bg-base-100 dark:hover:bg-base-800 transition text-base-500 dark:text-base-400 pointer-coarse:hidden"
 				on:click={zoomOut}
 				aria-label={$i18n.t('Zoom out')}
 			>
@@ -847,7 +926,7 @@
 			</button>
 			<button
 				type="button"
-				class="shrink-0 min-w-12 h-7 px-1.5 py-1 text-center text-[0.6875rem] font-normal text-gray-500 dark:text-gray-400 rounded-md hover:bg-gray-100 dark:hover:bg-gray-800 transition tabular-nums"
+				class="shrink-0 min-w-12 h-7 px-1.5 py-1 text-center text-[0.6875rem] font-normal text-base-500 dark:text-base-400 rounded-md hover:bg-base-100 dark:hover:bg-base-800 transition tabular-nums"
 				on:click={resetView}
 				aria-label={$i18n.t('Reset zoom')}
 			>
@@ -855,7 +934,7 @@
 			</button>
 			<button
 				type="button"
-				class="shrink-0 min-w-7 h-7 inline-flex items-center justify-center p-1.5 rounded-md hover:bg-gray-100 dark:hover:bg-gray-800 transition text-gray-500 dark:text-gray-400 pointer-coarse:hidden"
+				class="shrink-0 min-w-7 h-7 inline-flex items-center justify-center p-1.5 rounded-md hover:bg-base-100 dark:hover:bg-base-800 transition text-base-500 dark:text-base-400 pointer-coarse:hidden"
 				on:click={zoomIn}
 				aria-label={$i18n.t('Zoom in')}
 			>
@@ -870,6 +949,7 @@
 					/>
 				</svg>
 			</button>
+			<slot name="toolbar" />
 		</div>
 	{/if}
 </div>

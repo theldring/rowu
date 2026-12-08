@@ -1,11 +1,13 @@
 import { v4 as uuidv4 } from 'uuid';
-import type { TerminalContext } from '$lib/types';
-import type { TerminalTarget } from '$lib/apis/terminal';
+import type { MachineContext } from '$lib/types';
+import type { MachineTarget } from '$lib/apis/machines';
+import type { FolderSection } from '$lib/utils/folders';
 
 export type TabKind =
 	| 'chat'
 	| 'page'
 	| 'files'
+	| 'git'
 	| 'file'
 	| 'terminal'
 	| 'browser'
@@ -20,14 +22,17 @@ export type Tab = {
 	kind: TabKind;
 	label: string;
 	href?: string;
+	/** Sent when the chat opens; only set by in-app actions. */
 	initialPrompt?: string;
+	/** Put in the input without sending, e.g. from a link's ?q=. */
+	initialDraft?: string;
 	chatId?: string;
 	chatNumber?: number;
 	/** Set only when a new conversation explicitly inherits another chat's context. */
 	parentChatId?: string;
-	/** For an artifacts tab: the tab of the chat whose artifacts it shows. */
+	/** For an artifacts or Overview tab: the tab of the chat it shows. */
 	sourceTabId?: string;
-	terminalId?: string;
+	machineId?: string;
 	terminalNumber?: number;
 	path?: string;
 	page?: number | null;
@@ -35,9 +40,11 @@ export type Tab = {
 	directory?: string;
 	dirty?: boolean;
 	untitled?: boolean;
-	target?: TerminalTarget;
+	target?: MachineTarget;
 	browserBaseUrl?: string;
-	context?: TerminalContext | null;
+	context?: MachineContext | null;
+	/** For a preview tab: the cited source it shows. */
+	embed?: any;
 };
 export type TabGroup = { id: string; tabIds: string[]; activeId: string };
 export type SplitEdge = 'left' | 'right' | 'top' | 'bottom';
@@ -61,8 +68,10 @@ export type TabsState = {
 };
 export type ChatViewState = {
 	schemaVersion: 1;
-	selectedTerminalId: string | null;
+	selectedMachineId: string | null;
 	panels: TabsState;
+	/** A folder's own page as it was left. */
+	folderPage?: { section: FolderSection; directory?: string | null };
 };
 export type GroupRect = { left: number; top: number; width: number; height: number };
 export type SplitDivider = GroupRect & {
@@ -335,14 +344,14 @@ export function getLayoutRects(layout: TabLayout) {
 	return { groups, dividers };
 }
 
-export const fileTabId = (terminalId: string, path: string) =>
-	JSON.stringify(['file', terminalId, path]);
+export const fileTabId = (machineId: string, path: string) =>
+	JSON.stringify(['file', machineId, path]);
 
 // Queries selecting an editor resource identify a tab; view queries stay within it.
 export function pageTabKey(url: URL): string | null {
 	if (url.pathname.startsWith('/workspace/functions')) return null;
 	if (
-		!/^\/(?:$|c\/|channels\/|notes(?:\/|$)|automations(?:\/|$)|calendar(?:\/|$)|workspace(?:\/|$)|playground(?:\/|$)|home(?:\/|$))/.test(
+		!/^\/(?:$|c\/|channels\/|notes(?:\/|$)|tasks(?:\/|$)|automations(?:\/|$)|calendar(?:\/|$)|workspace(?:\/|$)|playground(?:\/|$)|home(?:\/|$))/.test(
 			url.pathname
 		)
 	)

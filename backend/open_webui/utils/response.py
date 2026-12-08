@@ -48,6 +48,15 @@ def normalize_usage(usage: dict) -> dict:
     return result
 
 
+def get_response_usage(response: dict) -> dict | None:
+    """Read a completion's usage, with llama.cpp timings folded in."""
+    usage = response.get('usage') or {}
+    timings = response.get('timings') or {}
+    if not isinstance(usage, dict) or not isinstance(timings, dict):
+        return None
+    return {**usage, **timings} or None
+
+
 USAGE_TOKEN_KEYS = {
     'input_tokens',
     'output_tokens',
@@ -567,7 +576,8 @@ def handle_responses_streaming_event(
             item = new_output[output_index].copy()
             new_output[output_index] = item
 
-            if 'content' not in item:
+            # vLLM opens reasoning items with content null
+            if item.get('content') is None:
                 item['content'] = []
             else:
                 # Copy content list

@@ -13,10 +13,25 @@ from open_webui.models.comments import delete_resource_comments
 from open_webui.internal.db import Base, get_async_db_context
 from open_webui.models.access_grants import AccessGrantModel, AccessGrants
 from open_webui.models.groups import Groups
+from open_webui.models.tags import Tags, delete_resource_tags, resource_tag_filter
 from open_webui.models.users import User, UserModel, UserResponse
 from open_webui.utils.json_codec import JSONCodec
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import JSON, BigInteger, Column, ForeignKey, Text, cast, delete, func, or_, select, update
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    Column,
+    ForeignKey,
+    Index,
+    Text,
+    and_,
+    cast,
+    delete,
+    func,
+    or_,
+    select,
+    update,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
@@ -126,14 +141,10 @@ def migrate_page_files(page: dict, files: list[dict]) -> None:
             url = file.get('url') or ''
             if not url:
                 continue
-            # These assets also back images in older versions of the page.
-            for snapshot in [content, *(page.get('versions') or [])]:
-                if not isinstance(snapshot, dict):
-                    continue
-                encoded = json.dumps(snapshot)
-                if reference in encoded:
-                    snapshot.update(json.loads(encoded.replace(reference, json.dumps(url)[1:-1])))
-                    changed = True
+            encoded = json.dumps(content)
+            if reference in encoded:
+                content.update(json.loads(encoded.replace(reference, json.dumps(url)[1:-1])))
+                changed = True
         elif file['id'] not in existing:
             attrs = {'id': file['id'], 'name': file.get('name') or file['id'], 'size': file.get('size') or 0}
             href = f'/api/v1/files/{file["id"]}/content'
@@ -163,7 +174,6 @@ def normalize_pages(data: dict | None, note_title: str | None = None) -> dict:
                 'id': 'main',
                 'title': note_title or 'Untitled',
                 'content': data.get('content') or {'json': None, 'html': '', 'md': ''},
-                'versions': data.get('versions') or [],
                 'revision': 0,
                 'generation': 0,
             }
@@ -175,7 +185,6 @@ def normalize_pages(data: dict | None, note_title: str | None = None) -> dict:
                 'id': 'main',
                 'title': note_title or 'Untitled',
                 'content': {'json': None, 'html': '', 'md': ''},
-                'versions': [],
                 'revision': 0,
                 'generation': 0,
             },
@@ -188,20 +197,19 @@ def normalize_pages(data: dict | None, note_title: str | None = None) -> dict:
     legacy_files = data.pop('files', None) or []
     for page in data['pages']:
         files = page.pop('files', None)
-        if files is None:
+        if files is None and legacy_files:
             # Old whole-note files belong to main; subpages only retain referenced images.
-            references = json.dumps([page.get('content'), page.get('versions')])
-            files = (
-                legacy_files
-                if page['id'] == 'main'
-                else [
+            if page['id'] == 'main':
+                files = legacy_files
+            else:
+                references = json.dumps(page.get('content'))
+                files = [
                     file
                     for file in legacy_files
                     if isinstance(file, dict)
                     and file.get('type') == 'image'
                     and f'data://{file.get("id")}' in references
                 ]
-            )
         if files:
             migrate_page_files(page, files)
     data.setdefault('pages_revision', 0)
@@ -270,7 +278,6 @@ def apply_page_operation(data: dict, operation: NotePageOperation) -> dict:
                 'parent_id': operation.parent_id,
                 'title': title,
                 'content': {'json': None, 'html': '', 'md': ''},
-                'versions': [],
                 'revision': 0,
                 'generation': 0,
             }
@@ -335,7 +342,6 @@ def apply_page_operation(data: dict, operation: NotePageOperation) -> dict:
                 copy.update(
                     id=ids[copy['id']],
                     parent_id=ids.get(copy['parent_id'], copy['parent_id']),
-                    versions=[],
                     revision=0,
                     generation=0,
                 )
@@ -367,8 +373,6 @@ def update_page_content(
         # Socket snapshots retain their generation. External replacements invalidate old documents.
         if generation is None:
             page['generation'] = page.get('generation', 0) + 1
-    if 'versions' in changes:
-        page['versions'] = deepcopy(changes['versions'])
     if 'files' in changes:
         raise ValueError('Attach files through page content')
     return normalize_pages(data)
@@ -398,9 +402,12 @@ class Note(Base):
     title = Column(Text)
     data = Column(JSON, nullable=True)
     meta = Column(JSON, nullable=True)
+    folder_id = Column(Text, nullable=True)
 
     created_at = Column(BigInteger)
     updated_at = Column(BigInteger)
+
+    __table_args__ = (Index('ix_note_folder_id', 'folder_id'),)
 
 
 def sanitize_note_data(data: Optional[dict]) -> Optional[dict]:
@@ -438,6 +445,7 @@ class NoteModel(BaseModel):
     title: str
     data: Optional[dict] = None
     meta: Optional[dict] = None
+    folder_id: Optional[str] = None
     is_pinned: Optional[bool] = False
 
     access_grants: list[AccessGrantModel] = Field(default_factory=list)
@@ -467,6 +475,7 @@ class NoteForm(BaseModel):
     title: str
     data: Optional[dict] = None
     meta: Optional[dict] = None
+    folder_id: Optional[str] = None
     access_grants: Optional[list[dict]] = None
 
     @field_validator('data', mode='before')
@@ -494,6 +503,8 @@ class NoteUpdateForm(BaseModel):
 
 class NoteUserResponse(NoteModel):
     user: Optional[UserResponse] = None
+    # The note's tags as list rows show them: id, name and color.
+    tags: list[dict] = Field(default_factory=list)
 
 
 class NoteItemResponse(BaseModel):
@@ -530,14 +541,32 @@ class NoteTable:
         return note_model
 
     def _has_permission(self, db, query, filter: dict, permission: str = 'read'):
-        return AccessGrants.has_permission_filter(
-            db=db,
-            query=query,
-            DocumentModel=Note,
-            filter=filter,
-            resource_type='note',
-            permission=permission,
-        )
+        from open_webui.utils.access_control.folders import accessible_folder_ids
+
+        user_id = filter.get('user_id')
+        group_ids = filter.get('group_ids', [])
+        if not user_id:
+            return AccessGrants.has_permission_filter(
+                db=db,
+                query=query,
+                DocumentModel=Note,
+                filter=filter,
+                resource_type='note',
+                permission=permission,
+            )
+
+        def allowed(permission):
+            return or_(
+                AccessGrants.has_grant_expression(user_id, 'note', Note.id, permission, group_ids),
+                and_(
+                    Note.folder_id.is_not(None),
+                    Note.folder_id.in_(accessible_folder_ids(user_id, group_ids, permission)),
+                ),
+            )
+
+        if permission == 'read_only':
+            return query.filter(Note.user_id != user_id, allowed('read'), ~allowed('write'))
+        return query.filter(or_(Note.user_id == user_id, allowed(permission)))
 
     async def insert_new_note(
         self, user_id: str, form_data: NoteForm, db: Optional[AsyncSession] = None
@@ -611,6 +640,13 @@ class NoteTable:
                             )
                         )
 
+                # 'none' means untagged, as in a folder's chat list.
+                if filter.get('tag_ids'):
+                    stmt = stmt.filter(resource_tag_filter('note', Note.id, filter['tag_ids']))
+
+                if filter.get('folder_id'):
+                    stmt = stmt.filter(Note.folder_id == filter['folder_id'])
+
                 view_option = filter.get('view_option')
                 if view_option == 'created':
                     stmt = stmt.filter(Note.user_id == user_id)
@@ -654,6 +690,8 @@ class NoteTable:
             else:
                 stmt = stmt.order_by(Note.updated_at.desc())
 
+            stmt = stmt.order_by(Note.id)
+
             # Count BEFORE pagination
             count_result = await db.execute(select(func.count()).select_from(stmt.subquery()))
             total = count_result.scalar()
@@ -668,6 +706,7 @@ class NoteTable:
 
             note_ids = [note.id for note, _ in items]
             grants_map = await AccessGrants.get_grants_by_resources('note', note_ids, db=db)
+            tags = await Tags.get_tags_by_resources('note', note_ids, db=db)
 
             notes = []
             for note, user in items:
@@ -681,6 +720,7 @@ class NoteTable:
                             )
                         ).model_dump(),
                         user=(UserResponse(**UserModel.model_validate(user).model_dump()) if user else None),
+                        tags=tags.get(note.id, []),
                     )
                 )
 
@@ -698,7 +738,7 @@ class NoteTable:
             user_groups = await Groups.get_groups_by_member_id(user_id, db=db, include_inherited=True)
             user_group_ids = [group.id for group in user_groups]
 
-            stmt = select(Note).order_by(Note.updated_at.desc())
+            stmt = select(Note).order_by(Note.updated_at.desc(), Note.id)
             stmt = self._has_permission(db, stmt, {'user_id': user_id, 'group_ids': user_group_ids}, permission)
 
             if skip is not None:
@@ -756,16 +796,16 @@ class NoteTable:
                 data = normalize_pages(sanitize_note_data(note.data), note.title)
                 if form_data.page_operation:
                     data = apply_page_operation(data, form_data.page_operation)
-                if any(key in incoming for key in ('content', 'versions', 'files')):
+                if any(key in incoming for key in ('content', 'files')):
                     data = update_page_content(
                         data,
-                        form_data.page_id or ('main' if not {'content', 'versions'} & incoming.keys() else None),
+                        form_data.page_id or ('main' if 'content' not in incoming else None),
                         incoming,
                         form_data.page_generation,
                         form_data.page_revision,
                     )
                 data = normalize_pages(
-                    {**data, **{k: v for k, v in incoming.items() if k not in ('content', 'versions', 'files')}},
+                    {**data, **{k: v for k, v in incoming.items() if k not in ('content', 'files')}},
                     changes.get('title', note.title),
                 )
                 values = {'data': data, 'updated_at': max(time.time_ns(), (previous_updated_at or 0) + 1)}
@@ -841,6 +881,7 @@ class NoteTable:
             async with get_async_db_context(db) as db:
                 await AccessGrants.revoke_all_access('note', id, db=db)
                 recipients = await delete_resource_comments('note', [id], db=db)
+                await delete_resource_tags('note', [id], db)
                 await db.execute(delete(PinnedNote).filter(PinnedNote.note_id == id))
                 await db.execute(delete(Note).filter(Note.id == id))
                 await db.commit()
@@ -848,6 +889,35 @@ class NoteTable:
                 return True
         except Exception:
             return False
+
+    async def get_notes_by_folder_id_and_user_id(
+        self, folder_id: str, user_id: str, db: Optional[AsyncSession] = None
+    ) -> list[NoteModel]:
+        async with get_async_db_context(db) as db:
+            result = await db.execute(select(Note).filter_by(folder_id=folder_id, user_id=user_id))
+            return [await self._to_note_model(note, db=db) for note in result.scalars().all()]
+
+    async def update_note_folder_id_by_id(
+        self, id: str, folder_id: Optional[str], db: Optional[AsyncSession] = None
+    ) -> Optional[NoteModel]:
+        async with get_async_db_context(db) as db:
+            await db.execute(update(Note).filter_by(id=id).values(folder_id=folder_id))
+            await db.commit()
+            return await self.get_note_by_id(id, db=db)
+
+    async def move_notes_by_folder_id(
+        self, folder_id: str, new_folder_id: Optional[str], db: Optional[AsyncSession] = None
+    ) -> None:
+        async with get_async_db_context(db) as db:
+            await db.execute(update(Note).filter_by(folder_id=folder_id).values(folder_id=new_folder_id))
+            await db.commit()
+
+    async def get_tag_counts(
+        self, filter: dict, permission: str = 'write', db: Optional[AsyncSession] = None
+    ) -> list[dict]:
+        """Tags on the notes a list shows, with how many notes carry each, for its tag filter."""
+        note_ids = self._has_permission(db, select(Note.id), filter, permission=permission)
+        return await Tags.get_tag_counts('note', note_ids, db=db)
 
     async def get_pinned_note_ids(self, user_id: str, db: Optional[AsyncSession] = None) -> list[str]:
         async with get_async_db_context(db) as db:

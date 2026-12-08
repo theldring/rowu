@@ -9,16 +9,42 @@
 		getTagsById,
 		updateTagColorById
 	} from '$lib/apis/chats';
+	import {
+		addNoteTagById,
+		deleteNoteTagById,
+		getNoteTagsById,
+		updateNoteTagColorById
+	} from '$lib/apis/notes';
+	import {
+		addTaskTagById,
+		deleteTaskTagById,
+		getTaskTags,
+		getTaskTagsById,
+		updateTaskTagColorById
+	} from '$lib/apis/tasks';
 	import { colorDot, tagColor, tagColors, tagDot, type FolderTag } from '$lib/utils/tags';
 	import Check from '$lib/components/icons/Check.svelte';
 	import Plus from '$lib/components/icons/Plus.svelte';
 
 	const i18n = getContext<typeof import('$lib/i18n').default>('i18n');
 
-	/** Search, toggle, create and recolor a chat's tags. Render it inside a menu. */
-	export let chatId: string;
-	/** The chat's tags; null fetches them when the picker opens. */
+	/** Search, toggle, create and recolor a chat's, note's or task's tags. Render it inside a menu. */
+	export let resourceType: 'chats' | 'notes' | 'tasks' = 'chats';
+	/** Empty for a task not created yet: the picker then only edits `assigned`. */
+	export let id: string;
+	/** A task's folder: its tasks' tags are the ones offered, since they're the folder owner's. */
+	export let folderId: string | null = null;
+	/** The current tags; null fetches them when the picker opens. */
 	export let assigned: FolderTag[] | null = null;
+
+	const loaders = { chats: getTagsById, notes: getNoteTagsById, tasks: getTaskTagsById };
+	const adders = { chats: addTagById, notes: addNoteTagById, tasks: addTaskTagById };
+	const removers = { chats: deleteTagById, notes: deleteNoteTagById, tasks: deleteTaskTagById };
+	const colorers = {
+		chats: updateTagColorById,
+		notes: updateNoteTagColorById,
+		tasks: updateTaskTagColorById
+	};
 	export let onChange: (assigned: FolderTag[]) => Promise<void> | void = () => {};
 
 	let query = '';
@@ -27,22 +53,37 @@
 	let busy = false;
 	let input: HTMLInputElement;
 
+	let folderTags: FolderTag[] = [];
+
 	$: current = assigned ?? [];
+	$: known = resourceType === 'tasks' ? folderTags : (($userTags ?? []) as FolderTag[]);
 	$: needle = query.trim().toLowerCase();
 	$: options = [
 		...current,
-		...(($userTags ?? []) as FolderTag[]).filter(
-			(tag) => !current.some((item) => item.id === tag.id)
-		)
+		...known.filter((tag) => !current.some((item) => item.id === tag.id))
 	].filter((tag) => tag.name.toLowerCase().includes(needle));
 	$: canCreate =
 		needle &&
 		needle !== 'none' &&
-		![...current, ...(($userTags ?? []) as FolderTag[])].some(
+		![...current, ...known].some(
 			(tag) => tag.id === needle.replaceAll(' ', '_') || tag.name.toLowerCase() === needle
 		);
 
 	const isAssigned = (tag: FolderTag) => current.some((item) => item.id === tag.id);
+
+	const refresh = async () => {
+		if (resourceType === 'tasks') folderTags = await getTaskTags(localStorage.token, folderId);
+		else $userTags = await getAllTags(localStorage.token);
+	};
+
+	const add = (name: string): Promise<FolderTag[]> =>
+		id
+			? adders[resourceType](localStorage.token, id, name)
+			: Promise.resolve([...current, { id: name.toLowerCase().replaceAll(' ', '_'), name }]);
+	const remove = (tag: FolderTag): Promise<FolderTag[]> =>
+		id
+			? removers[resourceType](localStorage.token, id, tag.name)
+			: Promise.resolve(current.filter((item) => item.id !== tag.id));
 
 	async function mutate(action: () => Promise<FolderTag[]>, reset = false) {
 		if (busy) return;
@@ -50,7 +91,7 @@
 		try {
 			assigned = await action();
 			if (reset) query = '';
-			$userTags = await getAllTags(localStorage.token);
+			await refresh();
 			await onChange(assigned);
 		} catch (error) {
 			toast.error(String(error));
@@ -61,21 +102,15 @@
 		}
 	}
 
-	const toggle = (tag: FolderTag) =>
-		mutate(() =>
-			isAssigned(tag)
-				? deleteTagById(localStorage.token, chatId, tag.name)
-				: addTagById(localStorage.token, chatId, tag.name)
-		);
+	const toggle = (tag: FolderTag) => mutate(() => (isAssigned(tag) ? remove(tag) : add(tag.name)));
 
 	onMount(async () => {
 		input?.focus();
 		try {
-			const [all, mine] = await Promise.all([
-				getAllTags(localStorage.token),
-				assigned ? Promise.resolve(assigned) : getTagsById(localStorage.token, chatId)
+			const [, mine] = await Promise.all([
+				refresh(),
+				assigned || !id ? Promise.resolve(assigned) : loaders[resourceType](localStorage.token, id)
 			]);
-			$userTags = all;
 			assigned = mine ?? [];
 		} catch (error) {
 			toast.error(String(error));
@@ -87,13 +122,12 @@
 	on:submit|preventDefault={() => {
 		const exact = options.find((tag) => tag.name.toLowerCase() === needle);
 		if (exact) void toggle(exact);
-		else if (canCreate)
-			void mutate(() => addTagById(localStorage.token, chatId, query.trim()), true);
+		else if (canCreate) void mutate(() => add(query.trim()), true);
 	}}
 >
 	<input
 		bind:this={input}
-		class="h-7 w-full bg-transparent px-2 text-xs outline-none placeholder:text-gray-400 dark:placeholder:text-gray-500"
+		class="h-7 w-full bg-transparent px-2 text-xs outline-none placeholder:text-base-400 dark:placeholder:text-base-500"
 		aria-label={$i18n.t('Find or create a tag')}
 		placeholder={$i18n.t('Add tags…')}
 		maxlength="64"
@@ -106,7 +140,7 @@
 	{#each options as tag (tag.id)}
 		{@const checked = isAssigned(tag)}
 		<div
-			class="group/tag flex h-[1.6875rem] items-center rounded-xl pr-1 hover:bg-gray-50/60 dark:hover:bg-gray-800/60"
+			class="group/tag flex h-[1.6875rem] items-center rounded-xl pe-1 hover:bg-base-50/60 dark:hover:bg-base-800/60"
 		>
 			<button
 				type="button"
@@ -117,19 +151,19 @@
 				on:click={() => toggle(tag)}
 			>
 				<span
-					class="mr-1 flex size-3 shrink-0 items-center justify-center rounded-[0.25rem] border transition-colors {checked
-						? 'border-gray-800 bg-gray-800 text-white dark:border-gray-100 dark:bg-gray-100 dark:text-gray-900'
-						: 'border-gray-300 dark:border-gray-600'}"
+					class="me-1 flex size-3 shrink-0 items-center justify-center rounded-[0.25rem] border transition-colors {checked
+						? 'border-base-800 bg-base-800 text-base-0 dark:border-base-100 dark:bg-base-100 dark:text-base-900'
+						: 'border-base-300 dark:border-base-600'}"
 				>
 					{#if checked}<Check className="size-2" strokeWidth="3.5" />{/if}
 				</span>
 				<span class="size-1.5 shrink-0 rounded-full {tagDot(tag)}"></span>
-				<span class="min-w-0 flex-1 truncate text-left">{tag.name}</span>
+				<span class="min-w-0 flex-1 truncate text-start">{tag.name}</span>
 			</button>
-			{#if checked}
+			{#if checked && id}
 				<button
 					type="button"
-					class="flex size-5 items-center justify-center rounded-md transition hover:bg-gray-100 focus-visible:opacity-100 group-hover/tag:opacity-100 dark:hover:bg-gray-800 {coloring ===
+					class="flex size-5 items-center justify-center rounded-md transition hover:bg-base-100 focus-visible:opacity-100 group-hover/tag:opacity-100 dark:hover:bg-base-800 {coloring ===
 					tag.id
 						? 'opacity-100'
 						: 'opacity-0'}"
@@ -139,7 +173,7 @@
 					disabled={busy}
 					on:click={() => (coloring = coloring === tag.id ? '' : tag.id)}
 				>
-					<span class="size-2 rounded-full ring-2 ring-white dark:ring-gray-850 {tagDot(tag)}"
+					<span class="size-2 rounded-full ring-2 ring-base-0 dark:ring-base-850 {tagDot(tag)}"
 					></span>
 				</button>
 			{/if}
@@ -147,7 +181,7 @@
 		<!-- Colors open inline, so the picker also works inside hover submenus. -->
 		{#if checked && coloring === tag.id}
 			<div
-				class="flex items-center gap-0.5 pb-1 pl-6"
+				class="flex items-center gap-0.5 pb-1 ps-6"
 				role="radiogroup"
 				aria-label={$i18n.t('Color for {{tag}}', { tag: tag.name })}
 			>
@@ -158,14 +192,14 @@
 						aria-checked={tagColor(tag) === color}
 						aria-label={$i18n.t(color)}
 						title={$i18n.t(color)}
-						class="flex size-5 items-center justify-center rounded-md hover:bg-gray-50 dark:hover:bg-gray-800"
+						class="flex size-5 items-center justify-center rounded-md hover:bg-base-50 dark:hover:bg-base-800"
 						disabled={busy}
 						on:click={() =>
-							mutate(() => updateTagColorById(localStorage.token, chatId, tag.name, color))}
+							mutate(() => colorers[resourceType](localStorage.token, id, tag.name, color))}
 					>
 						<span
 							class="size-2 rounded-full {colorDot(color)} {tagColor(tag) === color
-								? 'ring-2 ring-gray-300 ring-offset-1 ring-offset-white dark:ring-gray-600 dark:ring-offset-gray-850'
+								? 'ring-2 ring-base-300 ring-offset-1 ring-offset-base-0 dark:ring-base-600 dark:ring-offset-base-850'
 								: ''}"
 						></span>
 					</button>
@@ -177,15 +211,15 @@
 	{#if canCreate}
 		<button
 			type="button"
-			class="flex h-[1.6875rem] w-full items-center gap-2 rounded-xl px-2 text-left text-[0.8125rem] hover:bg-gray-50/60 dark:hover:bg-gray-800/60"
+			class="flex h-[1.6875rem] w-full items-center gap-2 rounded-xl px-2 text-start text-[0.8125rem] hover:bg-base-50/60 dark:hover:bg-base-800/60"
 			disabled={busy}
-			on:click={() => mutate(() => addTagById(localStorage.token, chatId, query.trim()), true)}
+			on:click={() => mutate(() => add(query.trim()), true)}
 		>
-			<Plus className="size-3 text-gray-400" />
+			<Plus className="size-3 text-base-400" />
 			<span class="min-w-0 truncate">{$i18n.t('Create “{{name}}”', { name: query.trim() })}</span>
 		</button>
 	{:else if !options.length}
-		<div class="px-2 py-1.5 text-xs text-gray-400 dark:text-gray-500">
+		<div class="px-2 py-1.5 text-xs text-base-400 dark:text-base-500">
 			{$i18n.t('No tags yet. Type to create one.')}
 		</div>
 	{/if}

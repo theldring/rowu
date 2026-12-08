@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { toast } from 'svelte-sonner';
-	import { createEventDispatcher, onMount, getContext, tick } from 'svelte';
+	import { createEventDispatcher, onMount, onDestroy, getContext, tick } from 'svelte';
 	const dispatch = createEventDispatcher();
 
 	import { getBackendConfig } from '$lib/apis';
@@ -28,6 +28,7 @@
 	import AdminSettingRow from './AdminSettingRow.svelte';
 	import AdminSettingSection from './AdminSettingSection.svelte';
 	import AdminSettingSaveButton from './AdminSettingSaveButton.svelte';
+	import { getChangedKeys } from '$lib/utils';
 
 	const i18n = getContext<Writable<i18nType>>('i18n');
 
@@ -88,6 +89,9 @@
 	let STT_WHISPER_MODEL_LOADING = false;
 
 	let savedConfig: Record<string, any> | null = null;
+
+	export let dirty = false;
+	$: dirty = getChangedKeys(savedConfig, settings).length > 0;
 	$: settings = {
 		AUDIO_REALTIME_ENABLED: realtime.ENABLED,
 		AUDIO_REALTIME_PROVIDER: realtime.PROVIDER,
@@ -180,6 +184,7 @@
 		AUDIO_TTS_OPENAI_PARAMS: $i18n.t('settings.admin.audio.additionalParameters.label'),
 		REALTIME_TTS_PROMPT_TEMPLATE: $i18n.t('Prompt Template'),
 		AUDIO_TTS_AZURE_SPEECH_OUTPUT_FORMAT: $i18n.t('settings.admin.audio.outputFormat.label'),
+		// $i18n.t('Select how to split message text for TTS requests')
 		AUDIO_TTS_SPLIT_ON: $i18n.t('settings.admin.audio.responseSplitting.label')
 	};
 	const sensitiveKeys = [
@@ -204,14 +209,15 @@
 
 	// eslint-disable-next-line no-undef
 	let voices: SpeechSynthesisVoice[] = [];
+	let getVoicesLoop: ReturnType<typeof setInterval> | undefined;
 	let providerVoices: Voice[] = [];
 	let models: Awaited<ReturnType<typeof _getModels>>['models'] = [];
 	const inputClass =
-		'w-full h-7 rounded-lg border border-gray-100/50 bg-gray-50/40 px-2 text-xs text-gray-700 outline-hidden transition-colors placeholder:text-gray-300 focus:border-blue-400 dark:border-white/[0.04] dark:bg-white/[0.03] dark:text-gray-300 dark:placeholder:text-gray-700 dark:focus:border-blue-500';
+		'w-full h-7 rounded-lg border border-base-100/50 bg-base-50/40 px-2 text-xs text-base-700 outline-hidden transition-colors placeholder:text-base-300 focus:border-blue-400 dark:border-base-0/[0.04] dark:bg-base-0/[0.03] dark:text-base-300 dark:placeholder:text-base-700 dark:focus:border-blue-500';
 	const textareaClass =
-		'w-full rounded-lg border border-gray-100/50 bg-gray-50/40 px-2 py-1.5 text-xs text-gray-700 outline-hidden transition-colors placeholder:text-gray-300 focus:border-blue-400 dark:border-white/[0.04] dark:bg-white/[0.03] dark:text-gray-300 dark:placeholder:text-gray-700 dark:focus:border-blue-500';
+		'w-full rounded-lg border border-base-100/50 bg-base-50/40 px-2 py-1.5 text-xs text-base-700 outline-hidden transition-colors placeholder:text-base-300 focus:border-blue-400 dark:border-base-0/[0.04] dark:bg-base-0/[0.03] dark:text-base-300 dark:placeholder:text-base-700 dark:focus:border-blue-500';
 	const linkedHelpClass =
-		'text-[0.6875rem] text-gray-400 dark:text-gray-600 [&_a]:text-gray-900 [&_a]:hover:underline dark:[&_a]:text-gray-300';
+		'text-[0.6875rem] text-base-500 dark:text-base-400 [&_a]:text-base-900 [&_a]:hover:underline dark:[&_a]:text-base-300';
 
 	const getModels = async () => {
 		if (TTS_ENGINE === '') {
@@ -229,10 +235,11 @@
 	};
 
 	const getVoices = async () => {
+		clearInterval(getVoicesLoop);
 		if (TTS_ENGINE === '') {
 			providerVoices = [];
 
-			const getVoicesLoop = setInterval(() => {
+			getVoicesLoop = setInterval(() => {
 				voices = speechSynthesis.getVoices();
 
 				// do your loop
@@ -394,6 +401,8 @@
 		await getVoices();
 		await getModels();
 	});
+
+	onDestroy(() => clearInterval(getVoicesLoop));
 </script>
 
 <form
@@ -403,30 +412,27 @@
 		dispatch('save');
 	}}
 >
-	<h2 class="text-sm font-medium text-gray-900 dark:text-white mb-4">
-		{$i18n.t('settings.admin.audio.title')}
-	</h2>
 	{#if $config?.features?.slim === true}
-		<p class="mb-4 text-xs text-gray-500">
+		<p class="mb-4 text-xs text-base-500">
 			{$i18n.t(
 				'Slim requires external speech providers. Local speech models and audio conversion are unavailable.'
 			)}
 		</p>
 	{/if}
 
-	<div class="flex-1 min-h-0 overflow-y-auto scrollbar-hover pr-1.5">
+	<div class="flex-1 min-h-0 overflow-y-auto scrollbar-hover pe-1.5">
 		<AdminSettingSection title={$i18n.t('Voice calls')} first>
-			<AdminSettingRow label={$i18n.t('Call mode')}>
-				<SettingsSelect bind:value={realtime.ENABLED} ariaLabel={$i18n.t('Call mode')}>
+			<AdminSettingRow label={$i18n.t('Call mode')} let:labelId>
+				<SettingsSelect id={`${labelId}-control`} bind:value={realtime.ENABLED}>
 					<option value={false}>{$i18n.t('Standard')}</option>
 					<option value={true}>{$i18n.t('Realtime')}</option>
 				</SettingsSelect>
 			</AdminSettingRow>
 			{#if realtime.ENABLED}
-				<AdminSettingRow label={$i18n.t('Provider')}>
+				<AdminSettingRow label={$i18n.t('Provider')} let:labelId>
 					<SettingsSelect
+						id={`${labelId}-control`}
 						bind:value={realtime.PROVIDER}
-						ariaLabel={$i18n.t('Provider')}
 						on:change={() => (realtime.AUTH_TYPE = 'api_key')}
 					>
 						<option value="openai">{$i18n.t('settings.audio.realtime.openai')}</option>
@@ -439,8 +445,9 @@
 						description={realtime.AUTH_TYPE === 'microsoft_entra_id'
 							? $i18n.t('settings.audio.realtime.entraHelp')
 							: ''}
+						let:labelId
 					>
-						<SettingsSelect bind:value={realtime.AUTH_TYPE} ariaLabel={$i18n.t('Authentication')}>
+						<SettingsSelect id={`${labelId}-control`} bind:value={realtime.AUTH_TYPE}>
 							<option value="api_key">{$i18n.t('API Key')}</option>
 							<option value="microsoft_entra_id">{$i18n.t('settings.audio.realtime.entra')}</option>
 						</SettingsSelect>
@@ -468,6 +475,7 @@
 								variant="settings"
 								placeholder={$i18n.t('API Key')}
 								bind:value={realtime.OPENAI_API_KEY}
+								required
 							/>
 						</AdminSettingField>
 					{/if}
@@ -625,6 +633,7 @@
 						variant="settings"
 						placeholder={$i18n.t('settings.admin.audio.sttDeepgramApiKey.label')}
 						bind:value={STT_DEEPGRAM_API_KEY}
+						required
 					/>
 				</AdminSettingField>
 
@@ -720,6 +729,7 @@
 							variant="settings"
 							placeholder={$i18n.t('settings.admin.audio.sttMistralApiKey.label')}
 							bind:value={STT_MISTRAL_API_KEY}
+							required
 						/>
 					</AdminSettingField>
 				</div>
@@ -766,7 +776,7 @@
 							bind:value={STT_WHISPER_MODEL}
 						/>
 						<button
-							class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-gray-500 transition-colors hover:bg-black/5 hover:text-gray-900 aria-disabled:opacity-50 dark:text-gray-500 dark:hover:bg-white/5 dark:hover:text-white"
+							class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-base-500 transition-colors hover:bg-base-1000/5 hover:text-base-900 aria-disabled:opacity-50 dark:text-base-500 dark:hover:bg-base-0/5 dark:hover:text-base-0"
 							type="button"
 							on:click={() => {
 								sttModelUpdateHandler();
@@ -932,6 +942,7 @@
 							variant="settings"
 							placeholder={$i18n.t('settings.admin.audio.ttsMistralApiKey.label')}
 							bind:value={TTS_MISTRAL_API_KEY}
+							required
 						/>
 					</AdminSettingField>
 				</div>
@@ -944,7 +955,7 @@
 						{#each voices as voice}
 							<option
 								value={voice.voiceURI}
-								class="bg-gray-100 dark:bg-gray-700"
+								class="bg-base-100 dark:bg-base-700"
 								selected={TTS_VOICE === voice.voiceURI}>{voice.name}</option
 							>
 						{/each}
@@ -1099,18 +1110,16 @@
 
 			<datalist id="tts-model-list">
 				{#each models as model}
-					<option value={model.id} class="bg-gray-50 dark:bg-gray-700"></option>
+					<option value={model.id} class="bg-base-50 dark:bg-base-700"></option>
 				{/each}
 			</datalist>
 
 			<AdminSettingRow
 				label={$i18n.t('settings.admin.audio.responseSplitting.label')}
 				description={$i18n.t('settings.admin.audio.responseSplitting.description')}
+				let:labelId
 			>
-				<SettingsSelect
-					ariaLabel={$i18n.t('Select how to split message text for TTS requests')}
-					bind:value={TTS_SPLIT_ON}
-				>
+				<SettingsSelect id={`${labelId}-control`} bind:value={TTS_SPLIT_ON}>
 					{#each [{ value: TTS_RESPONSE_SPLIT.PUNCTUATION, label: $i18n.t('Punctuation') }, { value: TTS_RESPONSE_SPLIT.PARAGRAPHS, label: $i18n.t('Paragraphs') }, { value: TTS_RESPONSE_SPLIT.NONE, label: $i18n.t('None') }] as split}
 						<option value={split.value}>{split.label}</option>
 					{/each}
@@ -1118,7 +1127,7 @@
 			</AdminSettingRow>
 		</AdminSettingSection>
 	</div>
-	<div class="flex justify-end pt-6 text-sm font-normal">
+	<div class="flex justify-end pt-3 text-sm font-normal">
 		<AdminSettingSaveButton {settings} {savedConfig} labels={settingLabels} {sensitiveKeys} />
 	</div>
 </form>

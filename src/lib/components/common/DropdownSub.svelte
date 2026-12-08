@@ -6,7 +6,7 @@
 
 	/** CSS classes for the sub-content container */
 	export let contentClass =
-		'select-none rounded-2xl p-1 z-50 bg-white dark:bg-gray-850 dark:text-white shadow-lg border border-gray-100 dark:border-gray-800';
+		'select-none rounded-2xl p-1 z-50 bg-base-0 dark:bg-base-850 dark:text-base-0 shadow-lg border border-base-100 dark:border-base-800';
 
 	/** Max width at the default 16px root size; scales with the interface. */
 	export let maxWidth = 200;
@@ -29,7 +29,14 @@
 		}
 
 		async function handleKeydown(event: KeyboardEvent) {
-			if (!['Enter', ' ', 'ArrowRight'].includes(event.key)) return;
+			if (
+				![
+					'Enter',
+					' ',
+					document.documentElement.dir === 'rtl' ? 'ArrowLeft' : 'ArrowRight'
+				].includes(event.key)
+			)
+				return;
 
 			event.preventDefault();
 			await openSub(true);
@@ -66,7 +73,7 @@
 		if (parentContainer && innerContent) {
 			const parentWidth = parentContainer.offsetWidth;
 			if (parentWidth > 0) {
-				innerContent.style.minWidth = `${parentWidth}px`;
+				innerContent.style.minWidth = `min(${parentWidth}px, ${maxWidth / 16}rem)`;
 			}
 		}
 
@@ -74,7 +81,10 @@
 		const contentWidth = innerContent?.offsetWidth || 200;
 		const rightSpace = window.innerWidth - rect.right;
 
-		if (rightSpace >= contentWidth + sideOffset) {
+		// Submenus open toward the inline end: right in LTR, left in RTL when it fits.
+		const fitsRight = rightSpace >= contentWidth + sideOffset;
+		const fitsLeft = rect.left >= contentWidth + sideOffset;
+		if (document.documentElement.dir === 'rtl' ? fitsRight && !fitsLeft : fitsRight) {
 			// Open to the right: position flush with trigger, bridge gap with left padding
 			contentEl.style.left = `${rect.right}px`;
 			contentEl.style.right = 'auto';
@@ -138,7 +148,8 @@
 		element instanceof HTMLElement && element.matches('input, textarea, [contenteditable="true"]');
 
 	function handleContentKeydown(event: KeyboardEvent) {
-		if (['ArrowLeft', 'Home', 'End'].includes(event.key) && isTextField(event.target)) return;
+		const closeKey = document.documentElement.dir === 'rtl' ? 'ArrowRight' : 'ArrowLeft';
+		if ([closeKey, 'Home', 'End'].includes(event.key) && isTextField(event.target)) return;
 
 		if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key) && contentEl) {
 			const items = [
@@ -158,7 +169,7 @@
 			return;
 		}
 
-		if (event.key !== 'Escape' && event.key !== 'ArrowLeft') return;
+		if (event.key !== 'Escape' && event.key !== closeKey) return;
 
 		event.stopPropagation();
 		open = false;
@@ -207,8 +218,8 @@
 <div
 	use:trigger={open}
 	class="w-full {($settings?.highContrastMode ?? false)
-		? '[&>button:hover]:bg-gray-200! dark:[&>button:hover]:bg-gray-800!'
-		: '[&>button:hover]:bg-gray-50/60 dark:[&>button:hover]:bg-gray-800/60'}"
+		? '[&>button:hover]:bg-base-200! dark:[&>button:hover]:bg-base-800!'
+		: '[&>button:hover]:bg-base-50/60 dark:[&>button:hover]:bg-base-800/60'}"
 	on:mouseenter={handleMouseEnter}
 	on:mouseleave={handleMouseLeave}
 >

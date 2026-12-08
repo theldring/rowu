@@ -39,8 +39,10 @@ from open_webui.models.groups import Groups
 from open_webui.models.models import Models
 from open_webui.utils.tether import RelayClient, get_tether_connections
 from open_webui.models.users import UserModel
+from open_webui.socket.utils import RedisDict
 from open_webui.utils.access_control import check_model_access, has_connection_access, has_permission
 from open_webui.utils.anthropic import ANTHROPIC_VERSION, get_anthropic_models, is_anthropic_url
+from open_webui.utils.audit import set_audit_model
 from open_webui.utils.auth import get_admin_user, get_verified_user
 from open_webui.utils.headers import bearer_auth_header, get_headers_and_cookies, include_user_info_headers
 from open_webui.utils.json_codec import JSONCodec
@@ -91,25 +93,26 @@ async def send_get_request(
     config=None,
 ):
     try:
-        async with aiohttp.ClientSession(timeout=_MODEL_LIST_TIMEOUT, trust_env=True) as session:
-            if request and config:
-                headers, cookies = await get_headers_and_cookies(request, url, key, config, user=user)
-            else:
-                headers = {
-                    **({'Authorization': f'Bearer {key}'} if key else {}),
-                }
-                cookies = None
+        session = await get_session()
+        if request and config:
+            headers, cookies = await get_headers_and_cookies(request, url, key, config, user=user)
+        else:
+            headers = {
+                **({'Authorization': f'Bearer {key}'} if key else {}),
+            }
+            cookies = None
 
-                if ENABLE_FORWARD_USER_INFO_HEADERS and user:
-                    headers = include_user_info_headers(headers, user, request=request)
+            if ENABLE_FORWARD_USER_INFO_HEADERS and user:
+                headers = include_user_info_headers(headers, user, request=request)
 
-            async with session.get(
-                url,
-                headers=headers,
-                cookies=cookies,
-                ssl=AIOHTTP_CLIENT_SESSION_SSL,
-            ) as response:
-                return await response.json(loads=JSONCodec.loads)
+        async with session.get(
+            url,
+            headers=headers,
+            cookies=cookies,
+            ssl=AIOHTTP_CLIENT_SESSION_SSL,
+            timeout=_MODEL_LIST_TIMEOUT,
+        ) as response:
+            return await response.json(loads=JSONCodec.loads)
     except Exception as e:
         # Handle connection error here
         log.error(f'Connection error: {e}')
@@ -308,7 +311,7 @@ async def clear_models_cache(request: Request):
     if redis is not None:
         await redis.delete(BASE_MODELS_CACHE_KEY)
     request.app.state.BASE_MODELS = []
-    request.app.state.OPENAI_MODELS = {}
+    request.app.state.OPENAI_MODELS.clear()
     models = getattr(request.app.state, 'MODELS', None)
     if hasattr(models, 'clear'):
         models.clear()
@@ -602,7 +605,7 @@ async def speech(request: Request, user=Depends(get_verified_user)):
                 async for chunk in r.content.iter_chunked(8192):
                     await f.write(chunk)
 
-            async with aiofiles.open(file_body_path, 'w') as f:
+            async with aiofiles.open(file_body_path, 'w', encoding='utf-8') as f:
                 await f.write(JSONCodec.dumps(JSONCodec.loads(body.decode('utf-8'))))
 
             # Return the saved file
@@ -755,11 +758,11 @@ async def get_filtered_models(models, user, db=None):
     key_builder=lambda _func, request, user=None: f'openai_all_models_{user.id}' if user else 'openai_all_models',
 )
 async def get_all_models(request: Request, user: UserModel) -> dict[str, list]:
-    log.info('get_all_models()')
+    log.debug('get_all_models()')
 
     enable_openai_api, api_base_urls, _, api_configs = await get_openai_runtime_config()
     if not enable_openai_api:
-        request.app.state.OPENAI_MODELS = {}
+        request.app.state.OPENAI_MODELS.clear()
         return {'data': []}
 
     responses = await get_all_models_responses(request, user=user)
@@ -818,7 +821,10 @@ async def get_all_models(request: Request, user: UserModel) -> dict[str, list]:
     models = get_merged_models(map(extract_data, responses))
     log.debug('models: %s', models)
 
-    request.app.state.OPENAI_MODELS = models
+    if isinstance(request.app.state.OPENAI_MODELS, RedisDict):
+        request.app.state.OPENAI_MODELS.set(models)
+    else:
+        request.app.state.OPENAI_MODELS = models
     return {'data': list(models.values())}
 
 
@@ -841,60 +847,58 @@ async def get_models(request: Request, url_idx: int | None = None, user=Depends(
         url, key, api_config = await get_openai_connection(url_idx)
 
         r = None
-        async with aiohttp.ClientSession(
-            trust_env=True,
-            timeout=_MODEL_LIST_TIMEOUT,
-        ) as session:
-            try:
-                headers, cookies = await get_headers_and_cookies(request, url, key, api_config, user=user)
+        try:
+            headers, cookies = await get_headers_and_cookies(request, url, key, api_config, user=user)
 
-                if api_config.get('azure') or api_config.get('provider') == 'azure':
-                    models = {
-                        'data': api_config.get('model_ids', []) or [],
-                        'object': 'list',
-                    }
-                elif is_anthropic_url(url):
-                    models = await get_anthropic_models(url, key, user=user)
-                    if models is None:
-                        raise Exception('Failed to connect to Anthropic API')
-                else:
-                    async with session.get(
-                        f'{url}/models',
-                        headers=headers,
-                        cookies=cookies,
-                        ssl=AIOHTTP_CLIENT_SESSION_SSL,
-                    ) as r:
-                        if r.status != 200:
-                            error_detail = f'HTTP Error: {r.status}'
-                            try:
-                                res = await r.json(loads=JSONCodec.loads)
-                                if 'error' in res:
-                                    error_detail = f'External Error: {res["error"]}'
-                            except Exception:
-                                pass
-                            raise Exception(error_detail)
+            if api_config.get('azure') or api_config.get('provider') == 'azure':
+                models = {
+                    'data': api_config.get('model_ids', []) or [],
+                    'object': 'list',
+                }
+            elif is_anthropic_url(url):
+                models = await get_anthropic_models(url, key, user=user)
+                if models is None:
+                    raise Exception('Failed to connect to Anthropic API')
+            else:
+                session = await get_session()
+                async with session.get(
+                    f'{url}/models',
+                    headers=headers,
+                    cookies=cookies,
+                    ssl=AIOHTTP_CLIENT_SESSION_SSL,
+                    timeout=_MODEL_LIST_TIMEOUT,
+                ) as r:
+                    if r.status != 200:
+                        error_detail = f'HTTP Error: {r.status}'
+                        try:
+                            res = await r.json(loads=JSONCodec.loads)
+                            if 'error' in res:
+                                error_detail = f'External Error: {res["error"]}'
+                        except Exception:
+                            pass
+                        raise Exception(error_detail)
 
-                        response_data = await r.json(loads=JSONCodec.loads)
+                    response_data = await r.json(loads=JSONCodec.loads)
 
-                        if 'api.openai.com' in url:
-                            response_data['data'] = [
-                                model
-                                for model in response_data.get('data', [])
-                                if not any(name in model['id'] for name in _UNSUPPORTED_OPENAI_MODEL_KEYWORDS)
-                            ]
+                    if 'api.openai.com' in url:
+                        response_data['data'] = [
+                            model
+                            for model in response_data.get('data', [])
+                            if not any(name in model['id'] for name in _UNSUPPORTED_OPENAI_MODEL_KEYWORDS)
+                        ]
 
-                        models = response_data
-            except aiohttp.ClientError as e:
-                # ClientError covers all aiohttp requests issues
-                log.exception(f'Client error: {str(e)}')
-                # LICENSE covers this Open WebUI error identifier.
-                # Do not alter, remove, obscure, or replace it except as LICENSE permits:
-                # https://docs.openwebui.com/license.
-                raise HTTPException(status_code=500, detail='Open WebUI: Server Connection Error')
-            except Exception as e:
-                log.exception(f'Unexpected error: {e}')
-                error_detail = f'Unexpected error: {str(e)}'
-                raise HTTPException(status_code=500, detail=error_detail)
+                    models = response_data
+        except aiohttp.ClientError as e:
+            # ClientError covers all aiohttp requests issues
+            log.exception(f'Client error: {str(e)}')
+            # LICENSE covers this Open WebUI error identifier.
+            # Do not alter, remove, obscure, or replace it except as LICENSE permits:
+            # https://docs.openwebui.com/license.
+            raise HTTPException(status_code=500, detail='Open WebUI: Server Connection Error')
+        except Exception as e:
+            log.exception(f'Unexpected error: {e}')
+            error_detail = f'Unexpected error: {str(e)}'
+            raise HTTPException(status_code=500, detail=error_detail)
 
     if user.role == 'user' and not BYPASS_MODEL_ACCESS_CONTROL:
         models['data'] = await get_filtered_models(models, user)
@@ -1035,81 +1039,82 @@ async def verify_connection(
 
     api_config = form_data.config or {}
 
-    async with aiohttp.ClientSession(
-        trust_env=True,
-        timeout=_MODEL_LIST_TIMEOUT,
-    ) as session:
-        try:
-            headers, cookies = await get_headers_and_cookies(request, url, key, api_config, user=user)
+    try:
+        session = await get_session()
+        headers, cookies = await get_headers_and_cookies(request, url, key, api_config, user=user)
 
-            if api_config.get('azure') or api_config.get('provider') == 'azure':
-                # Only set api-key header if not using Azure Entra ID authentication
-                auth_type = api_config.get('auth_type', 'bearer')
-                if auth_type not in ('azure_ad', 'microsoft_entra_id'):
-                    headers['api-key'] = key
+        if api_config.get('azure') or api_config.get('provider') == 'azure':
+            # Only set api-key header if not using Azure Entra ID authentication
+            auth_type = api_config.get('auth_type', 'bearer')
+            if auth_type not in ('azure_ad', 'microsoft_entra_id'):
+                headers['api-key'] = key
 
-                # Azure v1 format: base URL already ends with /openai/v1,
-                # use standard /models endpoint without api-version.
-                is_azure_v1 = bool(re.search(r'/openai/v1(?:/|$)', url))
+            # Azure v1 format: base URL already ends with /openai/v1,
+            # use standard /models endpoint without api-version.
+            is_azure_v1 = bool(re.search(r'/openai/v1(?:/|$)', url))
 
-                if is_azure_v1:
-                    verify_url = f'{url.rstrip("/")}/models'
-                else:
-                    api_version = api_config.get('api_version', '') or '2023-03-15-preview'
-                    verify_url = f'{url}/openai/models?api-version={api_version}'
-
-                async with session.get(
-                    url=verify_url,
-                    headers=headers,
-                    cookies=cookies,
-                    ssl=AIOHTTP_CLIENT_SESSION_SSL,
-                ) as r:
-                    try:
-                        response_data = await r.json(loads=JSONCodec.loads)
-                    except Exception:
-                        response_data = await r.text()
-
-                    if r.status != 200:
-                        if isinstance(response_data, (dict, list)):
-                            return JSONResponse(status_code=r.status, content=response_data)
-                        else:
-                            return PlainTextResponse(status_code=r.status, content=response_data)
-
-                    return response_data
-            elif is_anthropic_url(url):
-                result = await get_anthropic_models(url, key)
-                if result is None:
-                    raise HTTPException(status_code=500, detail=ERROR_MESSAGES.SERVER_CONNECTION_ERROR)
-                if 'error' in result:
-                    raise HTTPException(status_code=500, detail=result['error'])
-                return result
+            if is_azure_v1:
+                verify_url = f'{url.rstrip("/")}/models'
             else:
-                async with session.get(
-                    f'{url}/models',
-                    headers=headers,
-                    cookies=cookies,
-                    ssl=AIOHTTP_CLIENT_SESSION_SSL,
-                ) as r:
-                    try:
-                        response_data = await r.json(loads=JSONCodec.loads)
-                    except Exception:
-                        response_data = await r.text()
+                api_version = api_config.get('api_version', '') or '2023-03-15-preview'
+                verify_url = f'{url}/openai/models?api-version={api_version}'
 
-                    if r.status != 200:
-                        if isinstance(response_data, (dict, list)):
-                            return JSONResponse(status_code=r.status, content=response_data)
-                        else:
-                            return PlainTextResponse(status_code=r.status, content=response_data)
+            async with session.get(
+                url=verify_url,
+                headers=headers,
+                cookies=cookies,
+                ssl=AIOHTTP_CLIENT_SESSION_SSL,
+                timeout=_MODEL_LIST_TIMEOUT,
+            ) as r:
+                try:
+                    response_data = await r.json(loads=JSONCodec.loads)
+                except Exception:
+                    response_data = await r.text()
 
-                    return response_data
+                if r.status != 200:
+                    if isinstance(response_data, (dict, list)):
+                        return JSONResponse(status_code=r.status, content=response_data)
+                    else:
+                        return PlainTextResponse(status_code=r.status, content=response_data)
 
-        except aiohttp.ClientError as e:
-            # ClientError covers all aiohttp requests issues
-            log.exception(f'Client error: {str(e)}')
-            raise HTTPException(status_code=500, detail=ERROR_MESSAGES.SERVER_CONNECTION_ERROR)
-        except Exception as e:
-            log.exception(f'Unexpected error: {e}')
-            raise HTTPException(status_code=500, detail=ERROR_MESSAGES.SERVER_CONNECTION_ERROR)
+                return response_data
+        elif is_anthropic_url(url):
+            result = await get_anthropic_models(url, key)
+            if result is None:
+                raise HTTPException(status_code=500, detail=ERROR_MESSAGES.SERVER_CONNECTION_ERROR)
+            if 'error' in result:
+                raise HTTPException(status_code=500, detail=result['error'])
+            return result
+        else:
+            async with session.get(
+                f'{url}/models',
+                headers=headers,
+                cookies=cookies,
+                ssl=AIOHTTP_CLIENT_SESSION_SSL,
+                timeout=_MODEL_LIST_TIMEOUT,
+            ) as r:
+                try:
+                    response_data = await r.json(loads=JSONCodec.loads)
+                except Exception:
+                    response_data = await r.text()
+
+                if r.status != 200:
+                    if isinstance(response_data, (dict, list)):
+                        return JSONResponse(status_code=r.status, content=response_data)
+                    else:
+                        return PlainTextResponse(status_code=r.status, content=response_data)
+
+                return response_data
+
+    except aiohttp.ClientError as e:
+        # ClientError covers all aiohttp requests issues
+        log.exception(f'Client error: {str(e)}')
+        raise HTTPException(status_code=500, detail=ERROR_MESSAGES.SERVER_CONNECTION_ERROR)
+    except HTTPException:
+        raise
+    except Exception as e:
+        log.exception(f'Unexpected error: {e}')
+        raise HTTPException(status_code=500, detail=ERROR_MESSAGES.SERVER_CONNECTION_ERROR)
 
 
 def get_azure_allowed_params(api_version: str) -> set[str]:
@@ -1240,11 +1245,10 @@ def convert_to_responses_payload(payload: dict) -> dict:
     Convert Chat Completions payload to Responses API format.
 
     Chat Completions: { messages: [{role, content}], ... }
-    Responses API: { input: [{type: "message", role, content: [...]}], instructions: "system" }
+    Responses API: { input: [{type: "message", role, content: [...]}] }
     """
     messages = payload.pop('messages', [])
 
-    system_content = ''
     input_items = []
 
     for msg in messages:
@@ -1257,12 +1261,13 @@ def convert_to_responses_payload(payload: dict) -> dict:
             input_items.extend(_normalize_stored_item(item) for item in merge_tool_call_batches(stored_output))
             continue
 
+        # Newer OpenAI models never prompt-cache top-level instructions.
         if role == 'system':
-            if isinstance(content, str):
-                system_content = content
-            elif isinstance(content, list):
-                system_content = '\n'.join(p.get('text', '') for p in content if p.get('type') == 'text')
-            continue
+            role = 'developer'
+
+        # Reasoning items go back in front of the message or tool calls they led to.
+        if role == 'assistant':
+            input_items.extend(_normalize_stored_item(item) for item in msg.get('reasoning_items') or [])
 
         # Handle assistant messages with tool_calls (from convert_output_to_messages)
         if role == 'assistant' and msg.get('tool_calls'):
@@ -1345,9 +1350,6 @@ def convert_to_responses_payload(payload: dict) -> dict:
     if previous_response_id:
         responses_payload['previous_response_id'] = previous_response_id
 
-    if system_content:
-        responses_payload['instructions'] = system_content
-
     if 'max_tokens' in responses_payload:
         responses_payload['max_output_tokens'] = responses_payload.pop('max_tokens')
 
@@ -1363,6 +1365,14 @@ def convert_to_responses_payload(payload: dict) -> dict:
         'stop',
     ):
         responses_payload.pop(unsupported_key, None)
+
+    # Responses moved response_format to text.format, with json_schema's fields inlined.
+    response_format = responses_payload.pop('response_format', None)
+    if isinstance(response_format, dict):
+        text_format = {'type': response_format.get('type')}
+        if response_format.get('type') == 'json_schema':
+            text_format.update(response_format.get('json_schema') or {})
+        responses_payload['text'] = {**(responses_payload.get('text') or {}), 'format': text_format}
 
     # Convert Chat Completions tools format to Responses API format
     # Chat Completions: {"type": "function", "function": {"name": ..., "description": ..., "parameters": ...}}
@@ -1476,9 +1486,7 @@ async def generate_chat_completion(
     metadata = payload.pop('metadata', None)
 
     model_id = form_data.get('model')
-    # keep the model the client asked for when reached from /api/chat/completions
-    if not hasattr(request.state, 'model_id'):
-        request.state.model_id = model_id
+    set_audit_model(model_id)
     model_info = await Models.get_model_by_id(model_id)
     # The user's own connection, reached through their Tether. Only they can resolve it.
     tether_model = None if model_info else await get_tether_model(request, user, model_id)
@@ -1615,6 +1623,8 @@ async def generate_chat_completion(
     # (Chat Completions doesn't support images in tool content).
     if not is_responses and 'messages' in payload:
         for message in payload['messages']:
+            # Responses reasoning items mean nothing to a Chat Completions provider.
+            message.pop('reasoning_items', None)
             if message.get('role') == 'tool' and isinstance(message.get('content'), list):
                 parts = message['content']
                 text = ''.join(part.get('text', '') for part in parts if part.get('type') in ('input_text', 'text'))
@@ -1883,7 +1893,7 @@ async def responses(
 
     idx = 0
     model_id = form_data.model
-    request.state.model_id = model_id
+    set_audit_model(model_id)
 
     # Enforce per-model access control
     await check_model_access(user, await Models.get_model_by_id(model_id), BYPASS_MODEL_ACCESS_CONTROL)
@@ -2007,7 +2017,7 @@ async def proxy(path: str, request: Request, user=Depends(get_verified_user)):
 
     idx = 0
     model_id = payload.get('model') if isinstance(payload, dict) else None
-    request.state.model_id = model_id
+    set_audit_model(model_id)
     if model_id:
         models = request.app.state.OPENAI_MODELS
         if not models or model_id not in models:

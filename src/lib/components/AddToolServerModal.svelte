@@ -16,12 +16,15 @@
 	import Tooltip from '$lib/components/common/Tooltip.svelte';
 	import Switch from '$lib/components/common/Switch.svelte';
 	import Tags from './common/Tags.svelte';
-	import { slugify } from '$lib/utils';
+	import { compressImage, slugify } from '$lib/utils';
+	import { uploadFile } from '$lib/apis/files';
+	import { WEBUI_BASE_URL } from '$lib/constants';
 	import {
 		verifyToolServerConnection,
 		registerOAuthClient,
 		initiateOAuthRedirect
 	} from '$lib/apis/configs';
+	import { settings } from '$lib/stores';
 	import AccessControlModal from '$lib/components/workspace/common/AccessControlModal.svelte';
 	import AccessButton from '$lib/components/common/AccessButton.svelte';
 	import Spinner from '$lib/components/common/Spinner.svelte';
@@ -36,10 +39,14 @@
 	export let edit = false;
 
 	export let connection: any = null;
+	export let openapi = false;
 
 	let inputElement = null;
 
-	let type = 'openapi'; // 'openapi', 'mcp'
+	// Earlier wording, kept so i18n:parse does not drop its translations:
+	// $i18n.t('MCP support is experimental and its specification changes often, which can lead to incompatibilities. OpenAPI specification support is directly maintained by the Open WebUI team, making it the more reliable option for compatibility.')
+	// $i18n.t('Read more →')
+	let type = 'mcp'; // 'openapi', 'mcp'
 
 	let url = '';
 
@@ -59,6 +66,34 @@
 	let name = '';
 	let description = '';
 
+	// The connector's image, shown in connector lists and the chat tool picker.
+	let profileImageUrl = '';
+	let profileImageInput: HTMLInputElement;
+	const profileImageTypes = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+	// Stored as a link to the uploaded file, like model profile images.
+	$: profileImageSrc = profileImageUrl
+		? profileImageUrl.startsWith('/')
+			? `${WEBUI_BASE_URL}${profileImageUrl}`
+			: profileImageUrl
+		: `${WEBUI_BASE_URL}/static/favicon.png`;
+
+	const profileImageHandler = async (event: Event) => {
+		const input = event.currentTarget as HTMLInputElement;
+		const file = input.files?.[0];
+		input.value = '';
+		if (!file || !profileImageTypes.includes(file.type)) return;
+
+		const dataUrl = await new Promise<string>((resolve, reject) => {
+			const reader = new FileReader();
+			reader.onload = () => resolve(`${reader.result}`);
+			reader.onerror = reject;
+			reader.readAsDataURL(file);
+		});
+		// Resizing would drop GIF animation, so GIFs are kept as they are.
+		profileImageUrl =
+			file.type === 'image/gif' ? dataUrl : `${await compressImage(dataUrl, 250, 250)}`;
+	};
+
 	let oauthClientInfo = null;
 
 	let oauthClientId = '';
@@ -74,10 +109,10 @@
 	let showDeleteConfirmDialog = false;
 
 	const inputClass =
-		'bg-transparent outline-hidden placeholder:text-gray-300 dark:placeholder:text-gray-700';
+		'bg-transparent outline-hidden placeholder:text-base-300 dark:placeholder:text-base-700';
 	const selectClass =
-		'bg-transparent pr-5 outline-hidden placeholder:text-gray-300 dark:placeholder:text-gray-700';
-	const oauthAuthTypes = ['oauth_2.1', 'oauth_2.1_static'];
+		'bg-transparent pe-5 outline-hidden placeholder:text-base-300 dark:placeholder:text-base-700';
+	const oauthAuthTypes = ['oauth_2.1', 'oauth_2.1_static', 'oauth_2.1_cimd'];
 	$: verifyLabel = oauthAuthTypes.includes(auth_type)
 		? $i18n.t('Check OAuth Discovery')
 		: $i18n.t('Verify Connection');
@@ -136,9 +171,11 @@
 			client_secret?: string;
 			oauth_server_url?: string;
 			oauth_scope?: string;
+			auth_type?: string;
 		} = {
 			url: url,
 			client_id: id,
+			auth_type,
 			...(oauthScope ? { oauth_scope: oauthScope } : {}),
 			...(auth_type === 'oauth_2.1_static'
 				? { client_secret: oauthClientSecret, oauth_server_url: oauthServerUrl }
@@ -146,7 +183,19 @@
 		};
 
 		const res = await registerOAuthClient(localStorage.token, formData, 'mcp').catch((err) => {
-			toast.error($i18n.t('Registration failed'));
+			// Some servers advertise registration but only accept their partners (Dropbox, Figma).
+			if (auth_type === 'oauth_2.1') {
+				auth_type = 'oauth_2.1_static';
+				toast.error(
+					$i18n.t(
+						"This server doesn't allow automatic registration. Enter your own Client ID and Client Secret."
+					)
+				);
+			} else if (auth_type === 'oauth_2.1_cimd') {
+				toast.error(`${err}`);
+			} else {
+				toast.error($i18n.t('Registration failed'));
+			}
 			return null;
 		});
 
@@ -209,6 +258,7 @@
 				id,
 				name,
 				description,
+				...(profileImageUrl ? { profile_image_url: profileImageUrl } : {}),
 				...(oauthAuthTypes.includes(auth_type)
 					? {
 							...(oauthServerUrl ? { oauth_server_url: oauthServerUrl } : {}),
@@ -263,6 +313,7 @@
 					id = data.info.id ?? '';
 					name = data.info.name ?? '';
 					description = data.info.description ?? '';
+					profileImageUrl = data.info.profile_image_url ?? '';
 					oauthScope = data.info.oauth_scope ?? '';
 					oauthResourceParameter = data.info.oauth_resource_parameter ?? 'auto';
 				}
@@ -305,7 +356,8 @@
 					id: id,
 					name: name,
 					description: description,
-					...(type === 'mcp' && ['oauth_2.1', 'oauth_2.1_static'].includes(auth_type)
+					...(profileImageUrl ? { profile_image_url: profileImageUrl } : {}),
+					...(type === 'mcp' && oauthAuthTypes.includes(auth_type)
 						? {
 								...(oauthScope ? { oauth_scope: oauthScope } : {}),
 								oauth_resource_parameter: oauthResourceParameter
@@ -374,6 +426,25 @@
 			}
 		}
 
+		if (profileImageUrl.startsWith('data:')) {
+			const blob = await (await fetch(profileImageUrl)).blob();
+			const uploaded = await uploadFile(
+				localStorage.token,
+				new File([blob], `profile.${blob.type.split('/')[1].split('+')[0]}`, { type: blob.type }),
+				null,
+				false,
+				false
+			).catch((error) => {
+				toast.error(`${error}`);
+				return null;
+			});
+			if (!uploaded?.id) {
+				loading = false;
+				return;
+			}
+			profileImageUrl = `/api/v1/files/${uploaded.id}/content`;
+		}
+
 		const connection = {
 			type,
 			url,
@@ -396,6 +467,7 @@
 				id: id,
 				name: name,
 				description: description,
+				...(profileImageUrl ? { profile_image_url: profileImageUrl } : {}),
 				...(type === 'mcp' && oauthAuthTypes.includes(auth_type)
 					? {
 							...(oauthScope ? { oauth_scope: oauthScope } : {}),
@@ -419,7 +491,7 @@
 		show = false;
 
 		// reset form
-		type = 'openapi';
+		type = 'mcp';
 		url = '';
 
 		spec_type = 'url';
@@ -433,6 +505,7 @@
 		id = '';
 		name = '';
 		description = '';
+		profileImageUrl = '';
 
 		oauthClientInfo = null;
 		oauthClientId = '';
@@ -449,6 +522,7 @@
 	};
 
 	const init = async () => {
+		if (!connection) type = openapi ? 'openapi' : 'mcp';
 		forwardCookies = connection?.forward_cookies ?? false;
 		if (connection) {
 			type = connection?.type ?? 'openapi';
@@ -466,6 +540,7 @@
 			id = connection.info?.id ?? '';
 			name = connection.info?.name ?? '';
 			description = connection.info?.description ?? '';
+			profileImageUrl = connection.info?.profile_image_url ?? '';
 			oauthClientInfo = connection.info?.oauth_client_info ?? null;
 			oauthClientId = connection.info?.oauth_client_id ?? '';
 			oauthClientSecret = connection.info?.oauth_client_secret ?? '';
@@ -499,8 +574,8 @@
 	bind:show
 >
 	<div>
-		<div class=" flex justify-between dark:text-gray-100 px-5 pt-4 pb-2">
-			<h1 class=" text-lg font-medium self-center font-primary">
+		<div class=" flex justify-between dark:text-base-100 px-4 pt-3 pb-2">
+			<h1 class="text-sm font-medium self-center">
 				{#if edit}
 					{$i18n.t('Edit Connection')}
 				{:else}
@@ -524,6 +599,11 @@
 						{$i18n.t('Export')}
 					</button>
 				</div>
+				<AccessButton
+					on:click={() => {
+						showAccessControlModal = true;
+					}}
+				/>
 				<button
 					class="self-center"
 					aria-label={$i18n.t('Close Configure Connection Modal')}
@@ -536,7 +616,7 @@
 			</div>
 		</div>
 
-		<div class="flex flex-col md:flex-row w-full px-4 pb-4 md:space-x-4 dark:text-gray-200">
+		<div class="flex flex-col md:flex-row w-full px-4 pb-4 md:space-x-4 dark:text-base-200">
 			<div class=" flex flex-col w-full sm:flex-row sm:justify-center sm:space-x-6">
 				<input
 					bind:this={inputElement}
@@ -555,10 +635,10 @@
 						submitHandler();
 					}}
 				>
-					<div class="px-1">
+					<div>
 						<div class="flex gap-2 mb-1.5">
 							<div class="flex w-full justify-between items-center">
-								<div class=" text-xs text-gray-500">{$i18n.t('Type')}</div>
+								<div class=" text-xs text-base-500">{$i18n.t('Type')}</div>
 
 								<div class="">
 									<button
@@ -566,13 +646,13 @@
 											type = ['', 'openapi'].includes(type) ? 'mcp' : 'openapi';
 										}}
 										type="button"
-										class=" text-xs text-gray-700 dark:text-gray-300"
+										class=" text-xs text-base-700 dark:text-base-300"
 									>
 										{#if ['', 'openapi'].includes(type)}
 											{$i18n.t('settings.admin.integrations.openApi.label')}
 										{:else if type === 'mcp'}
 											{$i18n.t('settings.admin.integrations.mcp.label')}
-											<span class="text-gray-500">{$i18n.t('Streamable HTTP')}</span>
+											<span class="text-base-500">{$i18n.t('Streamable HTTP')}</span>
 										{/if}
 									</button>
 								</div>
@@ -580,9 +660,38 @@
 						</div>
 
 						<div class="flex gap-2">
+							<div class="relative shrink-0 self-end mb-0.5">
+								<input
+									bind:this={profileImageInput}
+									type="file"
+									hidden
+									accept={profileImageTypes.join(',')}
+									on:change={profileImageHandler}
+								/>
+								<Tooltip content={$i18n.t('Upload')}>
+									<button
+										class="block size-7 overflow-hidden rounded-lg"
+										type="button"
+										aria-label={$i18n.t('Upload')}
+										on:click={() => profileImageInput.click()}
+									>
+										<img src={profileImageSrc} alt="" class="size-full object-cover" />
+									</button>
+								</Tooltip>
+								{#if profileImageUrl}
+									<button
+										class="absolute -end-1 -top-1 flex size-3.5 items-center justify-center rounded-full bg-base-0 text-base-500 shadow-sm hover:text-base-900 dark:bg-base-850 dark:text-base-400 dark:hover:text-base-0"
+										type="button"
+										aria-label={$i18n.t('Remove')}
+										on:click={() => (profileImageUrl = '')}
+									>
+										<XMark className="size-2.5" strokeWidth="2.5" />
+									</button>
+								{/if}
+							</div>
 							<div class="flex flex-col flex-1">
 								<div class="flex justify-between mb-0.5">
-									<label for="enter-name" class={`text-xs text-gray-500`}>{$i18n.t('Name')}</label>
+									<label for="enter-name" class={`text-xs text-base-500`}>{$i18n.t('Name')}</label>
 								</div>
 
 								<div class="flex flex-1 items-center">
@@ -598,12 +707,14 @@
 							</div>
 							<div class="flex flex-col flex-1">
 								<div class="flex justify-between mb-0.5">
-									<label for="enter-id" class={`text-xs text-gray-500`}>
+									<label for="enter-id" class={`text-xs text-base-500`}>
 										{#if type === 'mcp'}
 											{$i18n.t('Connection ID')}
 										{:else}
 											{$i18n.t('ID')}
-											<span class="opacity-50">({$i18n.t('optional')})</span>
+											<span class={($settings?.highContrastMode ?? false) ? '' : 'opacity-50'}
+												>({$i18n.t('optional')})</span
+											>
 										{/if}</label
 									>
 								</div>
@@ -634,9 +745,7 @@
 						</div>
 
 						<div class="flex flex-col w-full mt-1 mb-1.5">
-							<label for="description" class={`mb-0.5 text-xs text-gray-500`}
-								>{$i18n.t('Description')}</label
-							>
+							<label for="description" class="sr-only">{$i18n.t('Description')}</label>
 
 							<div class="flex-1">
 								<input
@@ -653,7 +762,7 @@
 						<div class="flex gap-2">
 							<div class="flex flex-col w-full">
 								<div class="flex justify-between mb-0.5">
-									<label for="api-base-url" class={`text-xs text-gray-500`}>{$i18n.t('URL')}</label>
+									<label for="api-base-url" class={`text-xs text-base-500`}>{$i18n.t('URL')}</label>
 								</div>
 
 								<div class="flex flex-1 items-center">
@@ -667,9 +776,9 @@
 										required
 									/>
 
-									<Tooltip content={verifyLabel} className="shrink-0 flex items-center mr-1">
+									<Tooltip content={verifyLabel} className="shrink-0 flex items-center me-1">
 										<button
-											class="self-center p-1 bg-transparent hover:bg-gray-100 dark:hover:bg-gray-850 rounded-lg transition"
+											class="self-center p-1 bg-transparent hover:bg-base-100 dark:hover:bg-base-850 rounded-lg transition"
 											on:click={() => {
 												verifyHandler();
 											}}
@@ -693,7 +802,10 @@
 									</Tooltip>
 
 									<Tooltip content={enable ? $i18n.t('Enabled') : $i18n.t('Disabled')}>
-										<Switch bind:state={enable} />
+										<Switch
+											bind:state={enable}
+											ariaLabel={$i18n.t('Toggle whether current connection is active.')}
+										/>
 									</Tooltip>
 								</div>
 							</div>
@@ -703,7 +815,7 @@
 							<div class="flex flex-col w-full">
 								<div class="flex justify-between items-center">
 									<div class="flex gap-2 items-center">
-										<label for="select-bearer-or-session" class={`text-xs text-gray-500`}>
+										<label for="select-bearer-or-session" class={`text-xs text-base-500`}>
 											{$i18n.t('Auth')}
 										</label>
 									</div>
@@ -718,7 +830,7 @@
 															: $i18n.t('Please save the connection before authorizing OAuth')}
 													>
 														<button
-															class=" text-xs underline dark:text-gray-500 dark:hover:text-gray-200 text-gray-700 hover:text-gray-900 disabled:opacity-50 disabled:no-underline transition"
+															class=" text-xs underline dark:text-base-500 dark:hover:text-base-200 text-base-700 hover:text-base-900 disabled:opacity-50 disabled:no-underline transition"
 															type="button"
 															disabled={!edit}
 															on:click={authorizeOAuthHandler}
@@ -736,7 +848,7 @@
 														: $i18n.t('Register Client')}
 												>
 													<button
-														class=" text-xs underline dark:text-gray-500 dark:hover:text-gray-200 text-gray-700 hover:text-gray-900 transition"
+														class=" text-xs underline dark:text-base-500 dark:hover:text-base-200 text-base-700 hover:text-base-900 transition"
 														type="button"
 														on:click={() => {
 															registerOAuthClientHandler();
@@ -780,6 +892,7 @@
 											{#if type === 'mcp'}
 												<option value="oauth_2.1">{$i18n.t('OAuth 2.1')}</option>
 												<option value="oauth_2.1_static">{$i18n.t('OAuth 2.1 (Static)')}</option>
+												<option value="oauth_2.1_cimd">{$i18n.t('OAuth 2.1 (CIMD)')}</option>
 											{/if}
 										</select>
 									</div>
@@ -792,22 +905,30 @@
 												required={false}
 											/>
 										{:else if auth_type === 'none'}
-											<div class={`text-xs self-center translate-y-[1px] text-gray-500`}>
+											<div class={`text-xs self-center translate-y-[1px] text-base-500`}>
 												{$i18n.t('No authentication')}
 											</div>
 										{:else if auth_type === 'session'}
-											<div class={`text-xs self-center translate-y-[1px] text-gray-500`}>
+											<div class={`text-xs self-center translate-y-[1px] text-base-500`}>
 												{$i18n.t('Forwards system user session credentials to authenticate')}
 											</div>
 										{:else if auth_type === 'system_oauth'}
-											<div class={`text-xs self-center translate-y-[1px] text-gray-500`}>
+											<div class={`text-xs self-center translate-y-[1px] text-base-500`}>
 												{$i18n.t('Forwards system user OAuth access token to authenticate')}
 											</div>
 										{:else if auth_type === 'oauth_2.1'}
 											<div
-												class={`flex items-center text-xs self-center translate-y-[1px] text-gray-500`}
+												class={`flex items-center text-xs self-center translate-y-[1px] text-base-500`}
 											>
 												{$i18n.t('Uses OAuth 2.1 Dynamic Client Registration')}
+											</div>
+										{:else if auth_type === 'oauth_2.1_cimd'}
+											<div
+												class={`flex items-center text-xs self-center translate-y-[1px] text-base-500`}
+											>
+												{$i18n.t(
+													'Uses OAuth 2.1 Client ID Metadata Documents (needs a public HTTPS WEBUI_URL)'
+												)}
 											</div>
 										{:else if auth_type === 'oauth_2.1_static'}
 											<div class="flex flex-col gap-1.5 w-full mt-0.5">
@@ -840,7 +961,8 @@
 						<div class="flex items-center justify-between">
 							<button
 								type="button"
-								class="flex items-center gap-1 text-xs text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 transition mt-2"
+								class="flex items-center gap-1 text-xs text-base-500 dark:text-base-400 hover:text-base-700 dark:hover:text-base-200 transition mt-2"
+								aria-expanded={showAdvanced}
 								on:click={() => (showAdvanced = !showAdvanced)}
 							>
 								<svg
@@ -857,24 +979,16 @@
 								</svg>
 								{$i18n.t('Advanced')}
 							</button>
-
-							<AccessButton
-								className="mt-2"
-								on:click={() => {
-									showAccessControlModal = true;
-								}}
-								label={$i18n.t('Access Control')}
-							/>
 						</div>
 
 						{#if showAdvanced}
 							{#if ['', 'openapi'].includes(type)}
 								<div class="flex items-center justify-between gap-3 mt-2">
 									<div>
-										<label for="forward-cookies" class="text-xs text-gray-500">
+										<label for="forward-cookies" class="text-xs text-base-500">
 											{$i18n.t('Forward cookies')}
 										</label>
-										<p class="text-xs text-gray-500">
+										<p class="text-xs text-base-500">
 											{$i18n.t('Forward cookies from your Open WebUI request to this server.')}
 										</p>
 									</div>
@@ -891,7 +1005,7 @@
 									<div class="flex flex-col w-full">
 										<div class="flex justify-between items-center mb-0.5">
 											<div class="flex gap-2 items-center">
-												<label for="select-openapi-spec-type" class={`text-xs text-gray-500`}>
+												<label for="select-openapi-spec-type" class={`text-xs text-base-500`}>
 													{$i18n.t('OpenAPI Spec')}
 												</label>
 											</div>
@@ -926,7 +1040,7 @@
 														/>
 													</div>
 												{:else if spec_type === 'json'}
-													<div class={`text-xs w-full self-center translate-y-[1px] text-gray-500`}>
+													<div class={`text-xs w-full self-center translate-y-[1px] text-base-500`}>
 														<label for="json-spec" class="sr-only">{$i18n.t('JSON Spec')}</label>
 														<textarea
 															id="json-spec"
@@ -943,7 +1057,7 @@
 										</div>
 
 										{#if ['', 'url'].includes(spec_type)}
-											<div class={`text-xs mt-1 text-gray-500`}>
+											<div class={`text-xs mt-1 text-base-500`}>
 												{$i18n.t(`WebUI will make requests to "{{url}}"`, {
 													url: path.includes('://')
 														? path
@@ -958,7 +1072,7 @@
 							{#if type === 'mcp' && oauthAuthTypes.includes(auth_type)}
 								<div class="flex gap-2 mt-2">
 									<div class="flex flex-col w-full">
-										<label for="oauth-scope" class={`mb-0.5 text-xs text-gray-500`}
+										<label for="oauth-scope" class={`mb-0.5 text-xs text-base-500`}
 											>{$i18n.t('OAuth Scopes')}</label
 										>
 
@@ -977,7 +1091,7 @@
 
 								<div class="flex gap-2 mt-2">
 									<div class="flex flex-col w-full">
-										<label for="oauth-resource-parameter" class={`mb-0.5 text-xs text-gray-500`}
+										<label for="oauth-resource-parameter" class={`mb-0.5 text-xs text-base-500`}
 											>{$i18n.t('OAuth Resource Parameter')}</label
 										>
 
@@ -1000,7 +1114,7 @@
 								<div class="flex flex-col w-full">
 									<label
 										for="headers-input"
-										class={`mb-0.5 text-xs text-gray-500
+										class={`mb-0.5 text-xs text-base-500
 								`}>{$i18n.t('Headers')}</label
 									>
 
@@ -1021,53 +1135,31 @@
 									</div>
 								</div>
 							</div>
-						{/if}
 
-						<hr class=" border-gray-100/50 dark:border-gray-700/10 my-2.5 w-full" />
+							<div class="flex flex-col w-full mt-2">
+								<label for="function-name-filter-list" class={`mb-0.5 text-xs text-base-500`}
+									>{$i18n.t('Function Name Filter List')}</label
+								>
 
-						<div class="flex flex-col w-full mt-2">
-							<label for="function-name-filter-list" class={`mb-1 text-xs text-gray-500`}
-								>{$i18n.t('Function Name Filter List')}</label
-							>
-
-							<div class="flex-1">
-								<input
-									id="function-name-filter-list"
-									class={`w-full text-sm ${inputClass}`}
-									type="text"
-									bind:value={functionNameFilterList}
-									placeholder={$i18n.t('Enter function name filter list (e.g. func1, !func2)')}
-									autocomplete="off"
-								/>
+								<div class="flex-1">
+									<input
+										id="function-name-filter-list"
+										class={`w-full text-sm ${inputClass}`}
+										type="text"
+										bind:value={functionNameFilterList}
+										placeholder={$i18n.t('Enter function name filter list (e.g. func1, !func2)')}
+										autocomplete="off"
+									/>
+								</div>
 							</div>
-						</div>
+						{/if}
 					</div>
 
-					{#if type === 'mcp'}
-						<div
-							class=" bg-yellow-500/20 text-yellow-700 dark:text-yellow-200 rounded-2xl text-xs px-4 py-3 mb-2 mt-1"
-						>
-							<span class="font-normal">
-								{$i18n.t('Warning')}:
-							</span>
-							<!-- LICENSE covers this Open WebUI wordmark.
-							Do not alter, remove, obscure, or replace it except as LICENSE permits:
-							https://docs.openwebui.com/license. -->
-							{$i18n.t(
-								'MCP support is experimental and its specification changes often, which can lead to incompatibilities. OpenAPI specification support is directly maintained by the Open WebUI team, making it the more reliable option for compatibility.'
-							)}
-
-							<a class="font-normal underline" href="https://docs.openwebui.com/" target="_blank"
-								>{$i18n.t('Read more →')}</a
-							>
-						</div>
-					{/if}
-
-					<div class="flex justify-between items-center pt-3 text-sm font-medium">
+					<div class="flex justify-between items-center pt-3 text-xs">
 						<div>
 							{#if edit}
 								<button
-									class="px-1 py-1.5 text-sm font-medium text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200 hover:underline transition"
+									class="px-1 py-1.5 text-xs text-base-500 hover:text-base-700 dark:text-base-400 dark:hover:text-base-200 hover:underline transition"
 									type="button"
 									on:click={() => {
 										showDeleteConfirmDialog = true;
@@ -1079,7 +1171,7 @@
 						</div>
 
 						<button
-							class="flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-gray-900 px-2.5 text-xs font-normal text-white transition hover:bg-black disabled:opacity-60 dark:bg-gray-100 dark:text-gray-900 dark:hover:bg-white disabled:cursor-not-allowed"
+							class="flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-base-900 px-2.5 text-xs font-normal text-base-0 transition hover:bg-base-1000 disabled:opacity-60 dark:bg-base-100 dark:text-base-900 dark:hover:bg-base-0 disabled:cursor-not-allowed"
 							type="submit"
 							disabled={loading}
 						>
@@ -1098,7 +1190,7 @@
 	</div>
 </Modal>
 
-<AccessControlModal bind:show={showAccessControlModal} bind:accessGrants />
+<AccessControlModal bind:show={showAccessControlModal} bind:accessGrants allowTeams={false} />
 
 <ConfirmDialog
 	bind:show={showDeleteConfirmDialog}

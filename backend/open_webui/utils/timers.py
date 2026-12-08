@@ -12,11 +12,12 @@ from typing import Literal
 from uuid import uuid4
 
 from fastapi import HTTPException, Request
+from open_webui.utils.machines import machine_id_of
 from open_webui.internal.db import get_async_db
 from open_webui.models.chat_messages import ChatMessages
 from open_webui.models.chats import Chat, ChatForm, Chats
 from open_webui.models.users import UserModel, Users
-from open_webui.tasks import has_active_tasks
+from open_webui.runs import has_active_runs
 from open_webui.utils.auth import VERIFIED_USER_ROLES
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.misc import get_message_list
@@ -110,7 +111,7 @@ async def create_timer(
         'skill_ids': copy.deepcopy(metadata.get('skill_ids') or []),
         'chat_context': copy.deepcopy(metadata.get('chat_context') or {}),
         'filter_ids': copy.deepcopy(metadata.get('filter_ids') or []),
-        'terminal_id': metadata.get('terminal_id'),
+        'machine_id': metadata.get('machine_id'),
         'features': copy.deepcopy(metadata.get('features') or {}),
         'files': copy.deepcopy(metadata.get('files') or []),
         'variables': copy.deepcopy(metadata.get('variables') or {}),
@@ -169,12 +170,12 @@ async def create_timer(
 
 
 async def claim_due_timers(now_ns: int, limit: int = 10) -> list[tuple[str, str]]:
-    """Claim due timers by moving them from pending to running."""
+    """Claim due timers, and running ones a restart or crash left behind."""
     async with get_async_db() as db:
         stmt = (
             select(Chat)
             .where(Chat.timer_at <= now_ns)
-            .where(Chat.meta['status'].as_string() == 'pending')
+            .where(Chat.meta['status'].as_string().in_(['pending', 'running']))
             .order_by(Chat.timer_at)
             .limit(limit)
         )
@@ -192,7 +193,8 @@ async def claim_due_timers(now_ns: int, limit: int = 10) -> list[tuple[str, str]
                 'timer_started_at': now_ns,
                 'timer_claim_id': claim_id,
             }
-            row.timer_at = None
+            # Still running a minute later means a restart or crash dropped it, so it is claimed again.
+            row.timer_at = now_ns + _TIME_UNITS_NS['m']
             row.updated_at = int(time.time())
             claimed.append((row.id, claim_id))
         await db.commit()
@@ -243,11 +245,6 @@ async def execute_due_timer(app, timer_id: str, claim_id: str | None = None) -> 
             return
 
         parent_chat_id = meta.get('parent_chat_id') or ''
-        parent = await Chats.get_chat_by_id_and_user_id(parent_chat_id, timer.user_id)
-        if not parent:
-            await _set_timer_state(timer_id, 'error', timer_error='parent chat no longer exists')
-            return
-
         prompt_message_id = meta.get('timer_task_message_id')
         prompt_message = await Chats.get_message_by_id_and_message_id(timer_id, prompt_message_id)
         if not prompt_message:
@@ -292,7 +289,7 @@ async def execute_due_timer(app, timer_id: str, claim_id: str | None = None) -> 
                 if not parent:
                     await _set_timer_state(timer_id, 'error', timer_error='parent chat no longer exists')
                     return
-                if await has_active_tasks(app.state.redis, parent_chat_id):
+                if await has_active_runs(app.state.redis, parent_chat_id):
                     timer_row = await db.get(Chat, timer_id)
                     if timer_row:
                         timer_meta = timer_row.meta or {}
@@ -302,14 +299,12 @@ async def execute_due_timer(app, timer_id: str, claim_id: str | None = None) -> 
                             'timer_claim_id': None,
                             'timer_started_at': None,
                         }
-                        timer_row.timer_at = timer_meta.get('timer_at')
+                        timer_row.timer_at = time.time_ns()
                         timer_row.updated_at = int(time.time())
                     await db.commit()
                     return
 
-                parent_chat = copy.deepcopy(parent.chat or {})
-                history = parent_chat.setdefault('history', {})
-                messages = history.setdefault('messages', {})
+                messages = await ChatMessages.get_messages_map_by_chat_id(parent_chat_id, db=db) or {}
                 done_assistants = [
                     message
                     for message in messages.values()
@@ -349,8 +344,11 @@ async def execute_due_timer(app, timer_id: str, claim_id: str | None = None) -> 
                     if user_message_id not in children:
                         children.append(user_message_id)
 
-                parent.chat = parent_chat
-                history['currentId'] = assistant_message_id
+                for message_id in (parent_id, user_message_id, assistant_message_id):
+                    if message_id in messages:
+                        await ChatMessages.upsert_message(
+                            message_id, parent_chat_id, timer.user_id, messages[message_id], db=db
+                        )
                 parent.current_message_id = assistant_message_id
                 parent.updated_at = int(time.time())
                 timer_row = await db.get(Chat, timer_id)
@@ -360,10 +358,9 @@ async def execute_due_timer(app, timer_id: str, claim_id: str | None = None) -> 
                         'status': 'completed',
                         'timer_completed_at': int(time.time_ns()),
                     }
+                    timer_row.timer_at = None
                     timer_row.updated_at = int(time.time())
                 await db.commit()
-            await ChatMessages.upsert_message(user_message_id, parent_chat_id, timer.user_id, user_message)
-            await ChatMessages.upsert_message(assistant_message_id, parent_chat_id, timer.user_id, assistant_message)
 
         await sio.emit(
             'events',
@@ -406,8 +403,8 @@ async def execute_due_timer(app, timer_id: str, claim_id: str | None = None) -> 
             'variables': run.get('variables') or {},
             'chat_variables': chat_context.get('chat_variables'),
         }
-        if run.get('terminal_id'):
-            form_data['terminal_id'] = run['terminal_id']
+        if machine_id_of(run):
+            form_data['machine_id'] = machine_id_of(run)
         request = Request(
             {
                 'type': 'http',
@@ -451,5 +448,6 @@ async def _set_timer_state(timer_id: str, status: str, **fields) -> None:
         if not row:
             return
         row.meta = {**(row.meta or {}), 'status': status, **fields}
+        row.timer_at = None
         row.updated_at = int(time.time())
         await db.commit()

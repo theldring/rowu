@@ -23,6 +23,8 @@ from open_webui.utils.tool_calling import prepare_tool_call
 
 log = logging.getLogger(__name__)
 SURROGATE_RE = re.compile('[\ud800-\udfff]')
+# Attachment references added by add_file_context, not typed by the user.
+FILE_CONTEXT_RE = re.compile(r'^<attached_files>\n.*?\n</attached_files>\n\n', re.DOTALL)
 MAX_DIFF_LINES = 5000
 
 
@@ -238,14 +240,20 @@ def get_last_user_message_item(messages: list[dict]) -> dict | None:
     return None
 
 
+def is_user_text_part(item: object) -> bool:
+    return (
+        isinstance(item, dict) and item.get('type') == 'text' and not FILE_CONTEXT_RE.fullmatch(item.get('text') or '')
+    )
+
+
 def get_content_from_message(message: dict) -> str | None:
     content = message.get('content')
     if isinstance(content, list):
         for item in content:
-            if isinstance(item, dict) and item.get('type') == 'text':
+            if is_user_text_part(item):
                 return item.get('text')
     elif content:
-        return content
+        return FILE_CONTEXT_RE.sub('', content)
 
     output_text = get_output_text(message.get('output'))
     return output_text or (content if isinstance(content, str) else None)
@@ -481,6 +489,8 @@ def convert_output_to_messages(
               (for legacy providers that expect reasoning as tagged content).
             - ``'reasoning_content'``: set as ``reasoning_content`` top-level field
               (for llama.cpp, which routes it via the chat template).
+            - ``'reasoning'``: set as ``reasoning`` top-level field
+              (for vLLM and OpenRouter).
         flatten_tool_images: Move tool output images into a following user
             message for Chat Completions providers.
     """
@@ -491,39 +501,32 @@ def convert_output_to_messages(
     messages = []
     pending_tool_calls = []
     pending_content = []
-    pending_reasoning = []  # Only populated for top-level structured reasoning fields.
-    pending_reasoning_details = []
+    pending_reasoning = {}  # Reasoning fields for the next assistant message.
     pending_tool_image_urls = []
     pending_tool_outputs = []
 
     def flush_pending():
-        nonlocal pending_content, pending_tool_calls, pending_reasoning, pending_reasoning_details
-        if not pending_content and not pending_tool_calls and not pending_reasoning and not pending_reasoning_details:
+        nonlocal pending_content, pending_tool_calls, pending_reasoning
+        if not pending_content and not pending_tool_calls and not pending_reasoning:
             return
 
         message = {
             'role': 'assistant',
             'content': '\n'.join(pending_content) if pending_content else (None if pending_tool_calls else ''),
             **({'tool_calls': pending_tool_calls} if pending_tool_calls else {}),
+            **pending_reasoning,
         }
 
-        if pending_reasoning:
-            if reasoning_format == 'thinking':
-                message['thinking'] = '\n'.join(pending_reasoning)
-            else:
-                message['reasoning_content'] = '\n'.join(pending_reasoning)
+        if reasoning_format in pending_reasoning:
+            message[reasoning_format] = '\n'.join(pending_reasoning[reasoning_format])
         elif pending_tool_calls and reasoning_format == 'reasoning_content':
             # DeepSeek rejects a tool call turn without reasoning_content.
             message['reasoning_content'] = ''
 
-        if pending_reasoning_details:
-            message['reasoning_details'] = pending_reasoning_details
-
         messages.append(message)
         pending_content = []
         pending_tool_calls = []
-        pending_reasoning = []
-        pending_reasoning_details = []
+        pending_reasoning = {}
 
     def flush_tool_images():
         nonlocal pending_tool_image_urls
@@ -632,6 +635,10 @@ def convert_output_to_messages(
             pending_tool_outputs.append(item)
 
         elif item_type == 'reasoning':
+            # Encrypted reasoning only helps the provider if it gets the item back whole.
+            if raw and item.get('encrypted_content'):
+                pending_reasoning.setdefault('reasoning_items', []).append(item)
+
             reasoning_details = item.get('reasoning_details') if raw else None
             if reasoning_details:
                 reasoning_details = reasoning_details if isinstance(reasoning_details, list) else [reasoning_details]
@@ -658,12 +665,12 @@ def convert_output_to_messages(
                     start_tag = item.get('start_tag', '<think>')
                     end_tag = item.get('end_tag', '</think>')
                     pending_content.append(f'{start_tag}{reasoning_text}{end_tag}')
-                elif reasoning_format in {'thinking', 'reasoning_content'}:
+                elif reasoning_format in {'thinking', 'reasoning_content', 'reasoning'}:
                     # Native providers: collect for their top-level reasoning field.
-                    pending_reasoning.append(reasoning_text)
+                    pending_reasoning.setdefault(reasoning_format, []).append(reasoning_text)
 
             if reasoning_details:
-                pending_reasoning_details.extend(reasoning_details)
+                pending_reasoning.setdefault('reasoning_details', []).extend(reasoning_details)
 
         elif item_type == 'open_webui:code_interpreter':
             # Always include code interpreter content so the LLM knows
@@ -712,11 +719,12 @@ def set_last_user_message_content(content: str, messages: list[dict]) -> list[di
         if message.get('role') == 'user':
             if isinstance(message.get('content'), list):
                 for item in message['content']:
-                    if item.get('type') == 'text':
+                    if is_user_text_part(item):
                         item['text'] = content
                         break
             else:
-                message['content'] = content
+                file_context_match = FILE_CONTEXT_RE.match(message.get('content') or '')
+                message['content'] = (file_context_match.group(0) if file_context_match else '') + content
             break
     return messages
 
@@ -764,7 +772,13 @@ def merge_system_messages(messages: list[dict]) -> list[dict]:
 
     for message in messages:
         if message.get('role') == 'system':
-            content = get_content_from_message(message)
+            content = message.get('content')
+            if isinstance(content, list):
+                content = '\n'.join(
+                    item['text'] for item in content if isinstance(item, dict) and item.get('type') == 'text'
+                )
+            else:
+                content = get_content_from_message(message)
             if content:
                 system_contents.append(content)
         else:
@@ -779,12 +793,14 @@ def merge_system_messages(messages: list[dict]) -> list[dict]:
 
 def update_message_content(message: dict, content: str, append: bool = True) -> dict:
     if isinstance(message['content'], list):
-        for item in message['content']:
+        items = reversed(message['content']) if append else message['content']
+        for item in items:
             if item['type'] == 'text':
                 if append:
                     item['text'] = f'{item["text"]}\n{content}'
                 else:
                     item['text'] = f'{content}\n{item["text"]}'
+                break
     else:
         if append:
             message['content'] = f'{message["content"]}\n{content}'

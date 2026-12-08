@@ -12,7 +12,7 @@
 		showSidebar,
 		user,
 		mobile,
-		type WorkspaceAction,
+		settings,
 		type WorkspaceSection
 	} from '$lib/stores';
 
@@ -23,13 +23,11 @@
 	import { getToolList } from '$lib/apis/tools';
 	import Tooltip from '$lib/components/common/Tooltip.svelte';
 	import Sidebar from '$lib/components/icons/Sidebar.svelte';
-	import SplitCreateButton from '$lib/components/common/SplitCreateButton.svelte';
 	import { formatNumber } from '$lib/utils';
 
 	const i18n = getContext<Writable<i18nType>>('i18n');
 
 	import { writable } from 'svelte/store';
-	const workspaceActions = writable<WorkspaceAction[]>([]);
 	const workspaceCounts = writable<Record<WorkspaceSection, number | null>>({
 		models: null,
 		knowledge: null,
@@ -37,24 +35,16 @@
 		skills: null,
 		tools: null
 	});
-	setContext<WorkspaceContext>('workspace', { workspaceActions, workspaceCounts });
+	setContext<WorkspaceContext>('workspace', { workspaceCounts });
 
 	let loaded = false;
-	let lastPath = '';
 	let activeWorkspaceSection = '';
-	let visibleActions = [];
-
-	$: if ($pageUrl.pathname !== lastPath) {
-		lastPath = $pageUrl.pathname;
-		workspaceActions.set([]);
-	}
 
 	$: if (loaded && $pageUrl.pathname.startsWith('/workspace')) {
 		loadWorkspaceCounts();
 	}
 
 	$: activeWorkspaceSection = $pageUrl.pathname.split('/')[2] ?? '';
-	$: visibleActions = $workspaceActions.filter((action) => action.visible ?? true);
 
 	const getCount = (res: any) => res?.total ?? (Array.isArray(res) ? res.length : null);
 	const formatCount = (count: number | null) => formatNumber(count ?? 0);
@@ -134,7 +124,7 @@
 			: ''} max-w-full"
 	>
 		<div class="flex h-full min-w-0 flex-1 flex-col">
-			<nav class="px-1.5 md:px-2.5 drag-region select-none">
+			<nav class="px-1.5 pb-0.5 md:px-2.5 drag-region select-none">
 				<div class="flex items-center gap-0.5 md:gap-1">
 					{#if $mobile && !pageTab}
 						<div class="{$showSidebar ? 'md:hidden' : ''} self-center flex flex-none items-center">
@@ -144,7 +134,7 @@
 							>
 								<button
 									id="sidebar-toggle-button"
-									class=" cursor-pointer flex rounded-lg hover:bg-gray-100 dark:hover:bg-gray-850 transition cursor-"
+									class=" cursor-pointer flex rounded-lg hover:bg-base-100 dark:hover:bg-base-850 transition cursor-"
 									aria-label={$showSidebar ? $i18n.t('Close Sidebar') : $i18n.t('Open Sidebar')}
 									on:click={() => {
 										showSidebar.set(!$showSidebar);
@@ -160,7 +150,7 @@
 
 					<div class="flex w-full items-center">
 						<div
-							class="flex min-w-0 mr-1.5 items-center gap-0.5 md:gap-1 scrollbar-none overflow-x-auto w-fit text-center text-sm font-normal bg-transparent py-1 touch-auto pointer-events-auto"
+							class="flex min-w-0 me-1.5 items-center gap-0.5 md:gap-1 scrollbar-none overflow-x-auto w-fit text-center text-sm font-normal bg-transparent py-1 touch-auto pointer-events-auto"
 							on:wheel={(e) => {
 								if (e.deltaY !== 0) {
 									e.preventDefault();
@@ -175,12 +165,14 @@
 									aria-current={activeWorkspaceSection === 'models' ? 'page' : null}
 									class="min-w-fit px-1 text-sm inline-flex items-center gap-1 {activeWorkspaceSection ===
 									'models'
-										? 'text-gray-900 dark:text-gray-100'
-										: 'text-gray-300 dark:text-gray-600 hover:text-gray-700 dark:hover:text-white'} transition select-none"
+										? 'text-base-900 dark:text-base-100'
+										: 'text-base-300 dark:text-base-600 hover:text-base-700 dark:hover:text-base-0'} transition select-none"
 									href="/workspace/models"
 								>
 									<span>{$i18n.t('Models')}</span>
-									<span class="text-sm opacity-60">
+									<span
+										class="text-sm {($settings?.highContrastMode ?? false) ? '' : 'opacity-60'}"
+									>
 										{formatCount($workspaceCounts.models)}
 									</span>
 								</a>
@@ -193,12 +185,14 @@
 									aria-current={activeWorkspaceSection === 'knowledge' ? 'page' : null}
 									class="min-w-fit px-1 text-sm inline-flex items-center gap-1 {activeWorkspaceSection ===
 									'knowledge'
-										? 'text-gray-900 dark:text-gray-100'
-										: 'text-gray-300 dark:text-gray-600 hover:text-gray-700 dark:hover:text-white'} transition select-none"
+										? 'text-base-900 dark:text-base-100'
+										: 'text-base-300 dark:text-base-600 hover:text-base-700 dark:hover:text-base-0'} transition select-none"
 									href="/workspace/knowledge"
 								>
 									<span>{$i18n.t('Knowledge')}</span>
-									<span class="text-sm opacity-60">
+									<span
+										class="text-sm {($settings?.highContrastMode ?? false) ? '' : 'opacity-60'}"
+									>
 										{formatCount($workspaceCounts.knowledge)}
 									</span>
 								</a>
@@ -211,12 +205,14 @@
 									aria-current={activeWorkspaceSection === 'prompts' ? 'page' : null}
 									class="min-w-fit px-1 text-sm inline-flex items-center gap-1 {activeWorkspaceSection ===
 									'prompts'
-										? 'text-gray-900 dark:text-gray-100'
-										: 'text-gray-300 dark:text-gray-600 hover:text-gray-700 dark:hover:text-white'} transition select-none"
+										? 'text-base-900 dark:text-base-100'
+										: 'text-base-300 dark:text-base-600 hover:text-base-700 dark:hover:text-base-0'} transition select-none"
 									href="/workspace/prompts"
 								>
 									<span>{$i18n.t('Prompts')}</span>
-									<span class="text-sm opacity-60">
+									<span
+										class="text-sm {($settings?.highContrastMode ?? false) ? '' : 'opacity-60'}"
+									>
 										{formatCount($workspaceCounts.prompts)}
 									</span>
 								</a>
@@ -229,12 +225,14 @@
 									aria-current={activeWorkspaceSection === 'skills' ? 'page' : null}
 									class="min-w-fit px-1 text-sm inline-flex items-center gap-1 {activeWorkspaceSection ===
 									'skills'
-										? 'text-gray-900 dark:text-gray-100'
-										: 'text-gray-300 dark:text-gray-600 hover:text-gray-700 dark:hover:text-white'} transition select-none"
+										? 'text-base-900 dark:text-base-100'
+										: 'text-base-300 dark:text-base-600 hover:text-base-700 dark:hover:text-base-0'} transition select-none"
 									href="/workspace/skills"
 								>
 									<span>{$i18n.t('Skills')}</span>
-									<span class="text-sm opacity-60">
+									<span
+										class="text-sm {($settings?.highContrastMode ?? false) ? '' : 'opacity-60'}"
+									>
 										{formatCount($workspaceCounts.skills)}
 									</span>
 								</a>
@@ -247,20 +245,18 @@
 									aria-current={activeWorkspaceSection === 'tools' ? 'page' : null}
 									class="min-w-fit px-1 text-sm inline-flex items-center gap-1 {activeWorkspaceSection ===
 									'tools'
-										? 'text-gray-900 dark:text-gray-100'
-										: 'text-gray-300 dark:text-gray-600 hover:text-gray-700 dark:hover:text-white'} transition select-none"
+										? 'text-base-900 dark:text-base-100'
+										: 'text-base-300 dark:text-base-600 hover:text-base-700 dark:hover:text-base-0'} transition select-none"
 									href="/workspace/tools"
 								>
 									<span>{$i18n.t('Tools')}</span>
-									<span class="text-sm opacity-60">
+									<span
+										class="text-sm {($settings?.highContrastMode ?? false) ? '' : 'opacity-60'}"
+									>
 										{formatCount($workspaceCounts.tools)}
 									</span>
 								</a>
 							{/if}
-						</div>
-
-						<div class="ml-auto flex shrink-0 items-center gap-1">
-							<SplitCreateButton actions={visibleActions} />
 						</div>
 					</div>
 

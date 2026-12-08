@@ -1,4 +1,5 @@
 <script lang="ts">
+	import FolderTaskCount from '$lib/components/tasks/FolderTaskCount.svelte';
 	import { getContext } from 'svelte';
 	const i18n = getContext('i18n');
 
@@ -7,7 +8,7 @@
 
 	import { toast } from 'svelte-sonner';
 
-	import { selectedFolder, user } from '$lib/stores';
+	import { folders, selectedFolder, user } from '$lib/stores';
 	import {
 		loadFolderDetails,
 		updateFolderDetails,
@@ -23,6 +24,7 @@
 	} from '$lib/apis/folders';
 	import { getChatsByFolderId } from '$lib/apis/chats';
 	import { refreshSidebar } from '$lib/stores/chatList';
+	import { hasDirectory } from '$lib/utils/folders';
 
 	import FolderModal from '$lib/components/layout/Sidebar/Folders/FolderModal.svelte';
 	import FolderShareModal from '$lib/components/layout/Sidebar/Folders/FolderShareModal.svelte';
@@ -34,6 +36,7 @@
 	export let folder: FolderDetails | null = null;
 	export let readOnly: boolean = false;
 	export let onNewChat: () => void = () => {};
+	export let onNewNote: (() => void) | null = null;
 	export let folderTabActions: import('svelte').Snippet | undefined = undefined;
 	$: folderTabActions = renderFolderActions;
 
@@ -89,6 +92,7 @@
 			const updatedFolder = { ...targetFolder, ..._folder };
 			if ($selectedFolder?.id === targetFolder.id) selectedFolder.set(updatedFolder);
 			onUpdate(updatedFolder);
+			return true;
 		}
 	};
 
@@ -157,6 +161,7 @@
 		if (res) {
 			toast.success($i18n.t('Folder created successfully'));
 			onUpdate();
+			return true;
 		}
 	};
 </script>
@@ -165,12 +170,14 @@
 	{#if folder && !readOnly}
 		<div class="flex shrink-0 items-center">
 			<FolderMenu
-				align="end"
 				{onNewChat}
+				{onNewNote}
 				onEdit={() => {
 					showFolderModal = true;
 				}}
 				onDelete={() => {
+					// Closing a directory is not a reason to lose its chats.
+					deleteFolderContents = !hasDirectory($folders, folder!.id);
 					showDeleteConfirm = true;
 				}}
 				onExport={() => {
@@ -186,7 +193,7 @@
 					: null}
 			>
 				<div
-					class="flex size-4 items-center justify-center rounded text-gray-400 hover:bg-gray-200 hover:text-gray-700 dark:hover:bg-white/10 dark:hover:text-white"
+					class="flex size-4 items-center justify-center rounded text-base-400 hover:bg-base-200 hover:text-base-700 dark:hover:bg-base-0/10 dark:hover:text-base-0"
 				>
 					<EllipsisHorizontal className="size-3" strokeWidth="1.5" />
 				</div>
@@ -218,7 +225,7 @@
 			deleteHandler();
 		}}
 	>
-		<div class=" text-sm text-gray-700 dark:text-gray-300 flex-1 line-clamp-3 mb-2">
+		<div class=" text-sm text-base-700 dark:text-base-300 flex-1 line-clamp-3 mb-2">
 			<!-- {$i18n.t('This will delete <strong>{{NAME}}</strong> and <strong>all its contents</strong>.', {
 				NAME: folder.name
 			})} -->
@@ -228,6 +235,8 @@
 			})}
 		</div>
 
+		{#if showDeleteConfirm}<FolderTaskCount folderId={folder.id} />{/if}
+
 		<div class="flex items-center gap-1.5">
 			<input
 				aria-label={$i18n.t('Delete all contents inside this folder')}
@@ -235,7 +244,7 @@
 				bind:checked={deleteFolderContents}
 			/>
 
-			<div class="text-xs text-gray-500">
+			<div class="text-xs text-base-500">
 				{$i18n.t('Delete all contents inside this folder')}
 			</div>
 		</div>

@@ -7,10 +7,13 @@
 	import Chat from '../Chat.svelte';
 	let chatView: Chat | undefined;
 	export const startRename = () => chatView?.startRename();
+	export const getOverview = () => chatView?.getOverview();
 	export let tabTitleEditor: import('svelte').Snippet | undefined = undefined;
 	export let tabActions: import('svelte').Snippet | undefined = undefined;
+	export let tabBarActions: import('svelte').Snippet | undefined = undefined;
 
 	export let initialPrompt = '';
+	export let initialDraft = '';
 	export let initialView: any = null;
 	export const captureView = () => ({
 		draft,
@@ -19,6 +22,7 @@
 		temporary: chatView?.isTemporary() ?? false
 	});
 	export let chatId = '';
+	export let tabActive = true;
 	export let streaming = false;
 	export let artifacts: Writable<{ type: string; content: string }[]> = writable([]);
 	export let onOpenArtifacts: (code?: string) => void = () => {};
@@ -31,7 +35,7 @@
 	const i18n = getContext<any>('i18n');
 	const draftKey = uuidv4();
 	const restored = !!initialView;
-	let draft = initialView?.draft ?? initialPrompt;
+	let draft = initialView?.draft ?? (initialPrompt || initialDraft);
 	let files: any[] = initialView?.files ?? [];
 	$: chatAllowed =
 		$user?.role === 'admin' ||
@@ -81,7 +85,7 @@
 					['doc', 'text', 'note', 'chat', 'folder', 'collection'].includes(item.type) ||
 					(item.type === 'file' && !isRasterImageContentType(item?.content_type))
 			);
-	const embeddedDraft = {
+	const embeddedDraft = initialView?.embeddedDraft ?? {
 		selectedModels: [modelId ?? ''],
 		params: context.length
 			? {
@@ -109,8 +113,10 @@
 		bind:this={chatView}
 		bind:tabTitleEditor
 		bind:tabActions
+		bind:tabBarActions
 		embedded={true}
 		tabbed={true}
+		{tabActive}
 		{parentChatId}
 		chatIdProp={chatId}
 		embeddedDraftKey={chatId ? '' : draftKey}
@@ -127,7 +133,7 @@
 		onEmbeddedChatTitle={(id, chatTitle) => onChatUpdate({ id, title: chatTitle })}
 	/>
 {:else}
-	<p role="status" class="px-4 py-2 text-xs text-gray-500">
+	<p role="status" class="px-4 py-2 text-xs text-base-500">
 		{$i18n.t('You do not have permission to use side chat.')}
 	</p>
 {/if}
